@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.9.2]
+
 ### Fixed
 
 - the `metadata` target saves a newly minted ARK to the archival object’s `external_ark_url`, so the next run reuses that ARK instead of minting another and turning the first into a redirect
