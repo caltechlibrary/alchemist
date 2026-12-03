@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import mimetypes
+import re
 import shutil
 import subprocess
 import tempfile
@@ -2113,7 +2114,12 @@ def has_valid_sequence_indicators(filepaths) -> bool:
 
 
 def update_external_ark_url(archival_object: dict) -> None:
-    """POST updated archival_object if external_ark_url has changed."""
+    """POST updated archival_object if external_ark_url has changed.
+
+    Reads the record back afterward and raises if ArchivesSpace didn’t save
+    the value, since archivesspace_post() doesn’t check the response. Copies
+    the saved record’s lock_version onto archival_object so a later POST of
+    the same dict isn’t rejected as stale."""
     archivesspace_archival_object = cascflow.archivesspace_get(
         archival_object["uri"]
     ).json()
@@ -2127,11 +2133,53 @@ def update_external_ark_url(archival_object: dict) -> None:
             archival_object.get("external_ark_url", ""),
         )
         cascflow.archivesspace_post(archival_object["uri"], archival_object)
+        saved_archival_object = cascflow.archivesspace_get(
+            archival_object["uri"]
+        ).json()
+        if saved_archival_object.get("external_ark_url") != archival_object.get(
+            "external_ark_url"
+        ):
+            raise RuntimeError(
+                "❌ external_ark_url NOT SAVED IN "
+                f"{archival_object.get('component_id', '')}: "
+                f"{archival_object.get('external_ark_url', '')}"
+            )
+        if "lock_version" in saved_archival_object:
+            archival_object["lock_version"] = saved_archival_object["lock_version"]
     return
 
 
+def get_digital_object_ark_file_version_uris(
+    archival_object: dict, naan: str
+) -> list[str]:
+    """Return the file_uri of each Persistent-URL or Web-Access file_version on
+    archival_object’s digital objects that contains an ARK with our NAAN."""
+    ark_pattern = re.compile(rf"ark:/?{re.escape(str(naan))}/", re.IGNORECASE)
+    uris = []
+    for instance in archival_object.get("instances", []):
+        digital_object = instance.get("digital_object", {}).get("_resolved") or {}
+        for file_version in digital_object.get("file_versions") or []:
+            if file_version.get("use_statement") not in (
+                "Persistent-URL",
+                "Web-Access",
+            ):
+                continue
+            file_uri = urllib.parse.unquote(str(file_version.get("file_uri", "")))
+            if ark_pattern.search(file_uri):
+                uris.append(file_uri)
+    return uris
+
+
 def get_our_ark(archival_object: dict) -> str:
-    # validate, update, or mint ARK as needed
+    """Return archival_object’s ARK, refreshing its resolver objects, or mint
+    one, and set archival_object["external_ark_url"] to its URL.
+
+    A newly minted ARK is saved to the archival object in ArchivesSpace before
+    this returns, so a failure later in the run can’t leave a minted ARK that
+    the next run doesn’t know about and mints over. Refuses to mint when the
+    digital object already has an ARK-based Persistent-URL or Web-Access file
+    version, since the archival object then has an ARK that its
+    external_ark_url doesn’t record."""
     naan = config("OUR_NAAN")
     s3_client = cascflow.establish_s3_connection()
     if s3_client is None:
@@ -2161,6 +2209,17 @@ def get_our_ark(archival_object: dict) -> str:
         )
         our_ark = existing_our_ark
     else:
+        ark_file_version_uris = get_digital_object_ark_file_version_uris(
+            archival_object, naan
+        )
+        if ark_file_version_uris:
+            raise RuntimeError(
+                "❌ NOT MINTING AN ARK FOR "
+                f"{archival_object.get('component_id', '')}: its digital object "
+                "already has ARK-based file versions "
+                f"({', '.join(ark_file_version_uris)}); set the archival "
+                "object’s external_ark_url to its ARK"
+            )
         minted_ark = arkminter.mint_ark(
             bucket_name=config("RESOLVER_BUCKET"),
             redirect_domain=config("ALCHEMIST_BASE_URL"),
@@ -2175,7 +2234,12 @@ def get_our_ark(archival_object: dict) -> str:
             shoulder=config("OUR_SHOULDER", default=""),
             s3_client=s3_client,
         )
+        archival_object["external_ark_url"] = (
+            f"https://{config('OUR_NMA')}/{minted_ark}"
+        )
+        update_external_ark_url(archival_object)
         our_ark = minted_ark
+    archival_object["external_ark_url"] = f"https://{config('OUR_NMA')}/{our_ark}"
     return our_ark
 
 
@@ -2555,9 +2619,6 @@ def main():
                 ):
                     continue
                 our_ark = get_our_ark(archival_object)
-                archival_object["external_ark_url"] = (
-                    f"https://{config('OUR_NMA')}/{our_ark}"
-                )
                 arrangement = cascflow.get_arrangement(archival_object)
                 filepaths = []
                 sequenced_filepaths = {}
@@ -2612,9 +2673,6 @@ def main():
             #     scheme built around the old path pattern. Under the new ARK-based
             #     paradigm this whole discovery mechanism, and COMMON_PATH_PREFIX itself,
             #     may no longer be the right approach and could become obsolete.
-            #   - Decide whether external_ark_url should also be persisted back to
-            #     ArchivesSpace here (via update_external_ark_url), as the publication/files
-            #     pipeline already does, once per-object handling is sorted out.
             if validation_results.get("identifier_level") == "resource":
                 if config("ALCHEMIST_CLOUDFRONT_DISTRIBUTION_ID", default=False):
                     # Invalidate everything under the resource path component.
@@ -2637,9 +2695,6 @@ def main():
                 logger.debug(f"🐞 STAGE_2_PATH_OBJ: {stage_2_path_obj}")
                 our_ark = get_our_ark(archival_object)
                 logger.debug(f"🐞 OUR_ARK: {our_ark}")
-                archival_object["external_ark_url"] = (
-                    f"https://{config('OUR_NMA')}/{our_ark}"
-                )
                 logger.debug(
                     f"🐞 ARCHIVAL_OBJECT[EXTERNAL_ARK_URL]: {archival_object['external_ark_url']}"
                 )

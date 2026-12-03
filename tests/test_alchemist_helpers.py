@@ -323,28 +323,65 @@ def test_is_publication_file_supported_false():
     assert alchemist.is_publication_file_supported(Path("foo.unsupported")) is False
 
 
-def test_update_external_ark_url_posts_when_changed(monkeypatch):
+def test_update_external_ark_url_posts_when_changed(patch_fake_archivesspace):
+    archival_object = {
+        "uri": "/repositories/2/archival_objects/1",
+        "component_id": "aspace_1",
+        "external_ark_url": "https://digital.example.edu/ark:99999/abc123x",
+        "lock_version": 3,
+    }
+    patch_fake_archivesspace["archival_objects_by_uri"][archival_object["uri"]] = {
+        "external_ark_url": "",
+        "lock_version": 3,
+    }
+
+    alchemist.update_external_ark_url(archival_object)
+
+    assert patch_fake_archivesspace["posts"] == [
+        (archival_object["uri"], {**archival_object, "lock_version": 3})
+    ]
+
+
+def test_update_external_ark_url_raises_when_not_saved(monkeypatch):
     archival_object = {
         "uri": "/repositories/2/archival_objects/1",
         "component_id": "aspace_1",
         "external_ark_url": "https://digital.example.edu/ark:99999/abc123x",
     }
-    post_calls = []
-
     monkeypatch.setattr(
         alchemist.cascflow,
         "archivesspace_get",
         lambda uri: SimpleNamespace(json=lambda: {"external_ark_url": ""}),
     )
+    monkeypatch.setattr(alchemist.cascflow, "archivesspace_post", lambda *args: None)
+
+    with pytest.raises(RuntimeError, match="NOT SAVED"):
+        alchemist.update_external_ark_url(archival_object)
+
+
+def test_update_external_ark_url_copies_saved_lock_version(monkeypatch):
+    archival_object = {
+        "uri": "/repositories/2/archival_objects/1",
+        "component_id": "aspace_1",
+        "external_ark_url": "https://digital.example.edu/ark:99999/abc123x",
+        "lock_version": 3,
+    }
+    stored = {"external_ark_url": "", "lock_version": 3}
+
+    def fake_post(uri, payload):
+        stored.update(payload)
+        stored["lock_version"] += 1
+
     monkeypatch.setattr(
         alchemist.cascflow,
-        "archivesspace_post",
-        lambda uri, payload: post_calls.append((uri, payload)),
+        "archivesspace_get",
+        lambda uri: SimpleNamespace(json=lambda: dict(stored)),
     )
+    monkeypatch.setattr(alchemist.cascflow, "archivesspace_post", fake_post)
 
     alchemist.update_external_ark_url(archival_object)
 
-    assert post_calls == [(archival_object["uri"], archival_object)]
+    assert archival_object["lock_version"] == 4
 
 
 def test_update_external_ark_url_skips_post_when_unchanged(monkeypatch):

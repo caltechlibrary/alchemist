@@ -6,6 +6,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- the `metadata` target saves a newly minted ARK to the archival object’s `external_ark_url`, so the next run reuses that ARK instead of minting another and turning the first into a redirect
+- `metadata`, `publication`, and `files` save a newly minted ARK to the archival object right after minting it, before any other step can fail, and raise if ArchivesSpace doesn’t keep the value
+
+### Changed
+
+- Alchemist refuses to mint an ARK for an archival object whose digital object already has an ARK-based `Persistent-URL` or `Web-Access` file version, and raises with those URLs so the existing ARK can be recorded in `external_ark_url`
+
 ## [3.9.1]
 
 ### Fixed
