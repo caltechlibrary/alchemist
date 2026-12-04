@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.10.0]
+
 ### Added
 
 - every generated page loads a usage beacon, `/caltecharchives.gif`, from its own site with the item’s ARK as its `id`, so a page view can be counted from the site’s access logs
