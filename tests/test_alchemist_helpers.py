@@ -1971,6 +1971,11 @@ def test_generated_page_includes_configured_matomo_tracker(monkeypatch):
     )
 
 
+def test_generated_page_loads_the_usage_beacon_with_its_ark(monkeypatch):
+    page = _render_video_page(monkeypatch, _video_config)
+    assert '<img src="/caltecharchives.gif?id=ark%3A99999/abc123x" width="1"' in page
+
+
 def test_matomo_tracker_needs_both_settings(monkeypatch):
     monkeypatch.setattr(
         alchemist,

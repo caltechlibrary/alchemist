@@ -1225,6 +1225,11 @@ def generate_archival_object_page(
                     ),
                     rights=RIGHTS_NOTICE_HTML,
                     matomo_tracker_url=get_matomo_tracker_url(),
+                    ark="/".join(
+                        archival_object["external_ark_url"]
+                        .split(config("OUR_NMA"))[-1]
+                        .split("/")[1:3]
+                    ),
                 )
             )
         logger.debug(

@@ -338,5 +338,7 @@
     {% if matomo_tracker_url %}
     <img referrerpolicy="no-referrer-when-downgrade" src="{{ matomo_tracker_url }}" style="border:0" alt="">
     {% endif %}
+    {#- usage beacon: the site’s access logs count a page view from this request #}
+    <img src="/caltecharchives.gif?id={{ ark | urlencode }}" width="1" height="1" style="border:0; display:none;" alt="">
   </body>
 </html>
