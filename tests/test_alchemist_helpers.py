@@ -1976,6 +1976,12 @@ def test_generated_page_loads_the_usage_beacon_with_its_ark(monkeypatch):
     assert '<img src="/caltecharchives.gif?id=ark%3A99999/abc123x" width="1"' in page
 
 
+def test_generated_page_has_the_global_lite_footer(monkeypatch):
+    page = _render_video_page(monkeypatch, _video_config)
+    assert 'src="https://media.library.caltech.edu/cl-webcomponents/footer-global-lite.js"' in page
+    assert "<footer-global-lite" in page
+    assert 'viewBox="0 0 1200 148"' in page
+
 def test_matomo_tracker_needs_both_settings(monkeypatch):
     monkeypatch.setattr(
         alchemist,
