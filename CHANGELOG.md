@@ -6,6 +6,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.12.2]
+
+### Fixed
+
+- moving an item to its ARK no longer drops a page when its other pages’ names give one the cover’s sequence number `0001`, or give two pages the same one (a cover named `_C` followed by `_p_001`, or pages from `_000`); every page is then numbered in order
+
 ## [3.12.1]
 
 ### Fixed
