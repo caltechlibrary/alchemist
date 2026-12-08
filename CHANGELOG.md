@@ -6,6 +6,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.12.1]
+
+### Fixed
+
+- a collection `metadata` run reads the archival objects in the collection’s tree, 100 at a time with their digital objects, instead of every digital object in the repository, which timed out
+
 ## [3.12.0]
 
 ### Added
