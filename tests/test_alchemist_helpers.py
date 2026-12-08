@@ -1250,6 +1250,111 @@ def test_migrate_legacy_s3_object_renames_to_canonical_indicator_filenames(
     }
 
 
+@pytest.mark.parametrize(
+    "page_names",
+    [
+        # a cover, then pages whose indicator would also be 0001
+        ["aspace_1_C", "aspace_1_p_001", "aspace_1_p_002", "aspace_1_p_004"],
+        ["aspace_1_C", "aspace_1_000", "aspace_1_001", "aspace_1_002"],
+    ],
+)
+def test_migrate_legacy_s3_object_numbers_pages_in_order_when_indicators_collide(
+    monkeypatch, page_names
+):
+    archival_object = _migration_archival_object(
+        "https://digital.example.edu/collections/collection_1/aspace_1",
+        thumbnail_identifier=f"collections/collection_1/aspace_1/{page_names[0]}",
+    )
+    monkeypatch.setattr(
+        alchemist,
+        "config",
+        lambda key, **kwargs: {
+            "ALCHEMIST_BASE_URL": "https://digital.example.edu",
+            "ALCHEMIST_IIIF_ENDPOINT": "https://iiif.example.edu",
+            "ALCHEMIST_BUCKET": "test-bucket",
+            "OUR_NMA": "resolver.example.edu",
+        }.get(key, kwargs.get("default")),
+    )
+    monkeypatch.setattr(
+        alchemist.cascflow,
+        "s3_list_object_keys",
+        lambda bucket, prefix: [
+            f"collections/collection_1/aspace_1/{name}.ptif" for name in reversed(page_names)
+        ],
+    )
+    copy_calls = []
+    put_calls = []
+    monkeypatch.setattr(
+        alchemist.cascflow,
+        "s3_copy_object",
+        lambda bucket, source_key, dest_key: copy_calls.append((source_key, dest_key)),
+    )
+    monkeypatch.setattr(
+        alchemist.cascflow,
+        "s3_put_object",
+        lambda bucket, key, **kwargs: put_calls.append((key, kwargs)),
+    )
+
+    sequenced_filepaths = alchemist.migrate_legacy_s3_object(
+        archival_object, "ark:99999/abc123x", copy_ptifs=True
+    )
+
+    expected = {
+        f"{number:04}": f"{name}.ptif" for number, name in enumerate(page_names, start=1)
+    }
+    assert {k: v.name for k, v in sequenced_filepaths.items()} == expected
+    assert list(sequenced_filepaths)[0] == "0001"
+    assert sorted(copy_calls) == sorted(
+        (
+            f"collections/collection_1/aspace_1/{filename}",
+            f"ark:99999/abc123x/{indicator}.ptif",
+        )
+        for indicator, filename in expected.items()
+    )
+    put_by_key = dict(put_calls)
+    for indicator, filename in expected.items():
+        assert put_by_key[f"collections/collection_1/aspace_1/{filename}"] == {
+            "website_redirect_location": f"/ark:99999/abc123x/{indicator}.ptif"
+        }
+
+
+def test_migrate_legacy_s3_object_keeps_distinct_page_indicators(monkeypatch):
+    archival_object = _migration_archival_object(
+        "https://digital.example.edu/collections/collection_1/aspace_1",
+        thumbnail_identifier="collections/collection_1/aspace_1/aspace_1_C",
+    )
+    monkeypatch.setattr(
+        alchemist,
+        "config",
+        lambda key, **kwargs: {
+            "ALCHEMIST_BASE_URL": "https://digital.example.edu",
+            "ALCHEMIST_IIIF_ENDPOINT": "https://iiif.example.edu",
+            "ALCHEMIST_BUCKET": "test-bucket",
+            "OUR_NMA": "resolver.example.edu",
+        }.get(key, kwargs.get("default")),
+    )
+    monkeypatch.setattr(
+        alchemist.cascflow,
+        "s3_list_object_keys",
+        lambda bucket, prefix: [
+            f"collections/collection_1/aspace_1/{name}.ptif"
+            for name in ("aspace_1_C", "aspace_1_p001", "aspace_1_p002")
+        ],
+    )
+    monkeypatch.setattr(alchemist.cascflow, "s3_copy_object", lambda *args: None)
+    monkeypatch.setattr(alchemist.cascflow, "s3_put_object", lambda *args, **kwargs: None)
+
+    sequenced_filepaths = alchemist.migrate_legacy_s3_object(
+        archival_object, "ark:99999/abc123x", copy_ptifs=True
+    )
+
+    assert {k: v.name for k, v in sequenced_filepaths.items()} == {
+        "0001": "aspace_1_C.ptif",
+        "p001": "aspace_1_p001.ptif",
+        "p002": "aspace_1_p002.ptif",
+    }
+
+
 def test_migrate_legacy_s3_object_uses_thumbnail_url_for_component_id_named_file(
     monkeypatch,
 ):

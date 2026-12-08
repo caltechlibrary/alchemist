@@ -1454,14 +1454,29 @@ def migrate_legacy_s3_object(
                 )
                 return None
         sequenced_filepaths["0001"] = Path(representative_filename)
-        # Any remaining pages of a genuine multi-page object do follow a
-        # sequence-suffixed naming convention, so get_sequence_indicator()
-        # is reasonable for them.
-        for filename in sorted(legacy_ptif_filenames):
-            if filename != representative_filename:
-                sequenced_filepaths[get_sequence_indicator(Path(filename))] = Path(
-                    filename
-                )
+        # The remaining pages of a multi-page object keep the sequence
+        # indicators in their names, unless one of them is the
+        # representative's "0001" or two of them share one (a cover named
+        # _C followed by _p_001, _p_002, ... or _000, _001, ...). Then every
+        # page is numbered in order instead, so no page's copy or redirect
+        # marker replaces another's.
+        other_filenames = sorted(
+            (
+                filename
+                for filename in legacy_ptif_filenames
+                if filename != representative_filename
+            ),
+            key=lambda filename: (get_sequence_indicator(Path(filename)), filename),
+        )
+        indicators = [
+            get_sequence_indicator(Path(filename)) for filename in other_filenames
+        ]
+        if "0001" in indicators or len(set(indicators)) != len(indicators):
+            for number, filename in enumerate(other_filenames, start=2):
+                sequenced_filepaths[f"{number:04}"] = Path(filename)
+        else:
+            for indicator, filename in zip(indicators, other_filenames):
+                sequenced_filepaths[indicator] = Path(filename)
     for filename in legacy_mp4_filenames:
         sequenced_filepaths.setdefault(get_sequence_indicator(Path(filename)), Path(filename))
 
