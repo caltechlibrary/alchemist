@@ -1,5 +1,7 @@
 import argparse
 
+from types import SimpleNamespace
+
 from pathlib import Path
 
 
@@ -307,23 +309,18 @@ def test_get_our_ark_mints_over_legacy_web_access_file_version(
 RESOURCE = {"uri": "/repositories/2/resources/7", "id_0": "collection_1"}
 
 
-def linked(number, component_id, resource=RESOURCE, external_ark_url=None):
+def archival_object(number, component_id, external_ark_url=None):
     return {
-        "ref": f"/repositories/2/archival_objects/{number}",
-        "_resolved": {
-            "uri": f"/repositories/2/archival_objects/{number}",
-            "component_id": component_id,
-            "resource": {"ref": resource["uri"]},
-            "external_ark_url": external_ark_url,
-        },
+        "uri": f"/repositories/2/archival_objects/{number}",
+        "component_id": component_id,
+        "external_ark_url": external_ark_url,
     }
 
 
-def web_access_object(url, *instances, publish=True):
+def web_access_object(url, publish=True):
     return {
         "publish": publish,
         "file_versions": [{"use_statement": "Web-Access", "file_uri": url}],
-        "linked_instances": list(instances),
     }
 
 
@@ -337,13 +334,9 @@ def use_fake_config(monkeypatch):
 
 def test_a_legacy_item_comes_from_the_archival_object_its_path_names(monkeypatch):
     use_fake_config(monkeypatch)
-    other = {"uri": "/repositories/2/resources/1", "id_0": "collection_2"}
     item = alchemist.collection_item(
-        web_access_object(
-            "https://digital.example.edu/collections/collection_1/aspace_1/",
-            linked(1, "aspace_1", resource=other),
-            linked(2, "aspace_1"),
-        ),
+        archival_object(2, "aspace_1"),
+        web_access_object("https://digital.example.edu/collections/collection_1/aspace_1/"),
         RESOURCE,
     )
     assert item == alchemist.CollectionItem(
@@ -357,10 +350,10 @@ def test_a_legacy_item_comes_from_the_archival_object_its_path_names(monkeypatch
 def test_an_ark_item_comes_from_the_archival_object_holding_its_ark(monkeypatch):
     use_fake_config(monkeypatch)
     item = alchemist.collection_item(
-        web_access_object(
-            "https://digital.example.edu/ark:99999/abc",
-            linked(3, "aspace_3", external_ark_url="https://resolver.example.edu/ark:99999/abc"),
+        archival_object(
+            3, "aspace_3", external_ark_url="https://resolver.example.edu/ark:99999/abc"
         ),
+        web_access_object("https://digital.example.edu/ark:99999/abc"),
         RESOURCE,
     )
     assert item.archival_object_uri == "/repositories/2/archival_objects/3"
@@ -368,33 +361,89 @@ def test_an_ark_item_comes_from_the_archival_object_holding_its_ark(monkeypatch)
 
 
 @pytest.mark.parametrize(
-    "digital_object",
+    ("archival_object_json", "digital_object"),
     [
-        # published from another collection
-        web_access_object(
-            "https://digital.example.edu/collections/collection_2/aspace_1", linked(1, "aspace_1")
+        # its path names another collection
+        (
+            archival_object(1, "aspace_1"),
+            web_access_object(
+                "https://digital.example.edu/collections/collection_2/aspace_1"
+            ),
+        ),
+        # its path names another component ID
+        (
+            archival_object(1, "aspace_1"),
+            web_access_object(
+                "https://digital.example.edu/collections/collection_1/aspace_9"
+            ),
         ),
         # not published
-        web_access_object(
-            "https://digital.example.edu/collections/collection_1/aspace_1",
-            linked(1, "aspace_1"),
-            publish=False,
-        ),
-        # its ARK is on an archival object in another collection
-        web_access_object(
-            "https://digital.example.edu/ark:99999/abc",
-            linked(
-                3,
-                "aspace_3",
-                resource={"uri": "/repositories/2/resources/1"},
-                external_ark_url="https://resolver.example.edu/ark:99999/abc",
+        (
+            archival_object(1, "aspace_1"),
+            web_access_object(
+                "https://digital.example.edu/collections/collection_1/aspace_1",
+                publish=False,
             ),
+        ),
+        # another archival object holds its ARK
+        (
+            archival_object(
+                3, "aspace_3", external_ark_url="https://resolver.example.edu/ark:99999/xyz"
+            ),
+            web_access_object("https://digital.example.edu/ark:99999/abc"),
         ),
     ],
 )
-def test_other_digital_objects_are_not_collection_items(monkeypatch, digital_object):
+def test_other_digital_objects_are_not_collection_items(
+    monkeypatch, archival_object_json, digital_object
+):
     use_fake_config(monkeypatch)
-    assert alchemist.collection_item(digital_object, RESOURCE) is None
+    assert (
+        alchemist.collection_item(archival_object_json, digital_object, RESOURCE)
+        is None
+    )
+
+
+def test_collection_items_come_from_the_collection_tree_in_batches(monkeypatch):
+    use_fake_config(monkeypatch)
+    numbers = list(range(1, 151))
+    requests = []
+
+    def fake_get(uri, params=None):
+        requests.append((uri, params))
+        if uri.endswith("/ordered_records"):
+            uris = [{"ref": RESOURCE["uri"]}] + [
+                {"ref": f"/repositories/2/archival_objects/{number}"}
+                for number in numbers
+            ]
+            return SimpleNamespace(json=lambda: {"uris": uris})
+        ids = [value for key, value in params if key == "id_set[]"]
+        results = [
+            {
+                **archival_object(int(number), f"aspace_{int(number):03}"),
+                "instances": [
+                    {
+                        "digital_object": {
+                            "_resolved": web_access_object(
+                                "https://digital.example.edu/collections/collection_1/"
+                                f"aspace_{int(number):03}"
+                            )
+                        }
+                    }
+                ]
+                if int(number) % 2
+                else [],
+            }
+            for number in ids
+        ]
+        return SimpleNamespace(json=lambda: results, raise_for_status=lambda: None)
+
+    monkeypatch.setattr(alchemist.cascflow, "archivesspace_get", fake_get)
+    items = alchemist.get_collection_items(RESOURCE)
+
+    assert [len([p for p in params if p[0] == "id_set[]"]) for _, params in requests[1:]] == [100, 50]
+    assert len(items) == 75
+    assert items[0].component_id == "aspace_001"
 
 
 def item(component_id, legacy=True):

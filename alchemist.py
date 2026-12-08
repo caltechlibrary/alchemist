@@ -2628,19 +2628,21 @@ def find_collection(identifier: str) -> dict | None:
     return cascflow.archivesspace_get(resources[0]["ref"]).json()
 
 
-def collection_item(digital_object: dict, resource: dict) -> CollectionItem | None:
-    """Return the item digital_object is in resource, if Alchemist published
-    it from there.
+def collection_item(
+    archival_object: dict, digital_object: dict, resource: dict
+) -> CollectionItem | None:
+    """Return the item digital_object is, if Alchemist published it from
+    archival_object in resource.
 
-    An item on an ARK comes from the archival object in resource that holds
-    the ARK in external_ark_url. Any other path under ALCHEMIST_BASE_URL is a
-    legacy path, which ends in the collection's identifier and the archival
-    object's component ID; the item comes from the archival object in
-    resource with that component ID when resource has that identifier. A
-    digital object linked to archival objects in other collections as well
-    counts only for the one it was published from, so unlike
-    cascflow.find_archival_object(), a component ID that archival objects in
-    two collections share is settled by the collection the path names."""
+    An item on an ARK comes from the archival object that holds the ARK in
+    external_ark_url. Any other path under ALCHEMIST_BASE_URL is a legacy
+    path, which ends in the collection's identifier and the archival
+    object's component ID; the item comes from the archival object with that
+    component ID when resource has that identifier. A digital object linked
+    to archival objects in other collections as well counts only for the one
+    it was published from, so unlike cascflow.find_archival_object(), a
+    component ID that archival objects in two collections share is settled
+    by the collection the path names."""
     if not digital_object.get("publish"):
         return None
     web_access_urls = [
@@ -2656,43 +2658,22 @@ def collection_item(digital_object: dict, resource: dict) -> CollectionItem | No
     if not web_access_url.startswith(base_url):
         return None
     path = web_access_url[len(base_url) :]
-    archival_objects = [
-        instance["_resolved"]
-        for instance in digital_object.get("linked_instances", [])
-        if "/archival_objects/" in instance.get("ref", "")
-        and "_resolved" in instance
-        and instance["_resolved"].get("resource", {}).get("ref") == resource["uri"]
-    ]
     if path.startswith(f"ark:{config('OUR_NAAN')}/"):
-        matches = [
-            archival_object
-            for archival_object in archival_objects
-            if (archival_object.get("external_ark_url") or "")
-            .rstrip("/")
-            .endswith(f"/{path}")
-        ]
-        if len(matches) != 1:
+        external_ark_url = (archival_object.get("external_ark_url") or "").rstrip("/")
+        if not external_ark_url.endswith(f"/{path}"):
             return None
         legacy = False
     else:
         *_, collection_identifier, name = ["", *path.split("/")]
-        if collection_identifier != resource["id_0"]:
-            return None
-        matches = [
-            archival_object
-            for archival_object in archival_objects
-            if archival_object.get("component_id") == name
-        ]
-        if len(matches) != 1:
-            logger.warning(
-                f"⚠️ NO SINGLE ARCHIVAL OBJECT IN {resource['id_0']} WITH "
-                f"COMPONENT ID {name}, SKIPPING: {digital_object.get('uri', '')}"
-            )
+        if (
+            collection_identifier != resource["id_0"]
+            or archival_object.get("component_id") != name
+        ):
             return None
         legacy = True
     return CollectionItem(
-        archival_object_uri=matches[0]["uri"],
-        component_id=matches[0].get("component_id", ""),
+        archival_object_uri=archival_object["uri"],
+        component_id=archival_object.get("component_id", ""),
         web_access_url=web_access_url,
         legacy=legacy,
     )
@@ -2700,20 +2681,34 @@ def collection_item(digital_object: dict, resource: dict) -> CollectionItem | No
 
 def get_collection_items(resource: dict) -> list[CollectionItem]:
     """Return every item Alchemist published from resource, in component ID
-    order, read from the repository's digital objects."""
+    order, read from the archival objects in its tree and their digital
+    objects, a batch at a time."""
     repository_id = config("ARCHIVESSPACE_REPOSITORY_ID", default="2")
+    archival_object_ids = [
+        record["ref"].rsplit("/", 1)[-1]
+        for record in cascflow.archivesspace_get(
+            f"{resource['uri']}/ordered_records"
+        ).json()["uris"]
+        if "/archival_objects/" in record["ref"]
+    ]
     items = []
-    page, last_page = 1, 1
-    while page <= last_page:
-        listing = cascflow.archivesspace_get(
-            f"/repositories/{repository_id}/digital_objects",
-            params={"page": page, "page_size": 250, "resolve[]": "linked_instances"},
-        ).json()
-        last_page = listing["last_page"]
-        for digital_object in listing["results"]:
-            if item := collection_item(digital_object, resource):
-                items.append(item)
-        page += 1
+    for start in range(0, len(archival_object_ids), 100):
+        response = cascflow.archivesspace_get(
+            f"/repositories/{repository_id}/archival_objects",
+            params=[
+                ("id_set[]", archival_object_id)
+                for archival_object_id in archival_object_ids[start : start + 100]
+            ]
+            + [("resolve[]", "digital_object")],
+        )
+        response.raise_for_status()
+        for archival_object in response.json():
+            for instance in archival_object.get("instances", []):
+                digital_object = instance.get("digital_object", {}).get("_resolved")
+                if digital_object and (
+                    item := collection_item(archival_object, digital_object, resource)
+                ):
+                    items.append(item)
     return sorted(items, key=lambda item: (item.component_id, item.archival_object_uri))
 
 
