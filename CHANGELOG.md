@@ -6,6 +6,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.12.0]
+
+### Added
+
+- the `metadata` target takes a collection identifier as its context and updates every item published from that collection, read from ArchivesSpace’s digital objects: it moves items at legacy paths to their ARK paths and republishes items already on ARKs; `validate` lists what the run will do, including items skipped because nothing is published under their legacy paths
+- `--limit` with a collection identifier migrates at most that many items at legacy paths, in component ID order, and republishes nothing, so a large collection can move over several runs
+- a collection run carries on past an item that fails, exits with an error naming the failures, and clears the CloudFront cache for ARK paths once
+
+### Changed
+
+- a digital object linked to archival objects in more than one collection is updated from the collection its legacy path names, or from the archival object that holds its ARK
+
 ## [3.11.0]
 
 ### Changed
