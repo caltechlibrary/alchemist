@@ -15,6 +15,7 @@ import textwrap
 import urllib.parse
 
 from collections import defaultdict
+from dataclasses import dataclass
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -151,10 +152,21 @@ targets:
   files        Replace the published files of archival objects from a
                source volume, and update their digital object records.
                CONTEXT is a volume name, as for publication.
-  metadata     Regenerate the published page and records of one archival
-               object from current ArchivesSpace metadata, without source
-               files. CONTEXT is its component unique identifier.
+  metadata     Regenerate published pages and records from current
+               ArchivesSpace metadata, without source files, moving items
+               at legacy paths to their ARK paths. CONTEXT is a component
+               unique identifier for one archival object, or a collection
+               identifier for every item published from that collection;
+               validate lists what a collection run will do.
 """
+
+
+def positive_int(value: str) -> int:
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"must be 1 or more, not {value}")
+    return number
+
 
 parser = argparse.ArgumentParser(
     description=(
@@ -191,6 +203,14 @@ for command, description in (
         required=True,
         help="A volume name or a component unique identifier, depending on "
         "the target.",
+    )
+    subparser.add_argument(
+        "--limit",
+        type=positive_int,
+        default=None,
+        help="With --target metadata and a collection identifier: migrate at "
+        "most this many items at legacy paths, and republish none already on "
+        "ARKs.",
     )
 
 args = None
@@ -2576,6 +2596,271 @@ def validate_metadata_for_update(validation_results: dict) -> None:
         logger.info(f"🉑 {component_id}")
 
 
+@dataclass
+class CollectionItem:
+    """An item Alchemist published from a collection: its archival object, and
+    its digital object's Web-Access URL."""
+
+    archival_object_uri: str
+    component_id: str
+    web_access_url: str
+    legacy: bool
+
+
+def find_collection(identifier: str) -> dict | None:
+    """Return the resource that identifier names, or None when it names an
+    archival object or no single resource. Like
+    cascflow.validate_metadata_identifier(), a component ID wins over a
+    resource identifier."""
+    repository_id = config("ARCHIVESSPACE_REPOSITORY_ID", default="2")
+    resources = cascflow.archivesspace_get(
+        f"/repositories/{repository_id}/find_by_id/resources",
+        params={"identifier[]": json.dumps([identifier])},
+    ).json()["resources"]
+    if len(resources) != 1:
+        return None
+    archival_objects = cascflow.archivesspace_get(
+        f"/repositories/{repository_id}/find_by_id/archival_objects",
+        params={"component_id[]": identifier},
+    ).json()["archival_objects"]
+    if archival_objects:
+        return None
+    return cascflow.archivesspace_get(resources[0]["ref"]).json()
+
+
+def collection_item(digital_object: dict, resource: dict) -> CollectionItem | None:
+    """Return the item digital_object is in resource, if Alchemist published
+    it from there.
+
+    An item on an ARK comes from the archival object in resource that holds
+    the ARK in external_ark_url. Any other path under ALCHEMIST_BASE_URL is a
+    legacy path, which ends in the collection's identifier and the archival
+    object's component ID; the item comes from the archival object in
+    resource with that component ID when resource has that identifier. A
+    digital object linked to archival objects in other collections as well
+    counts only for the one it was published from, so unlike
+    cascflow.find_archival_object(), a component ID that archival objects in
+    two collections share is settled by the collection the path names."""
+    if not digital_object.get("publish"):
+        return None
+    web_access_urls = [
+        file_version["file_uri"].strip().rstrip("/")
+        for file_version in digital_object.get("file_versions", [])
+        if file_version.get("use_statement") == "Web-Access"
+        and file_version.get("file_uri")
+    ]
+    if not web_access_urls:
+        return None
+    web_access_url = web_access_urls[0]
+    base_url = config("ALCHEMIST_BASE_URL").rstrip("/") + "/"
+    if not web_access_url.startswith(base_url):
+        return None
+    path = web_access_url[len(base_url) :]
+    archival_objects = [
+        instance["_resolved"]
+        for instance in digital_object.get("linked_instances", [])
+        if "/archival_objects/" in instance.get("ref", "")
+        and "_resolved" in instance
+        and instance["_resolved"].get("resource", {}).get("ref") == resource["uri"]
+    ]
+    if path.startswith(f"ark:{config('OUR_NAAN')}/"):
+        matches = [
+            archival_object
+            for archival_object in archival_objects
+            if (archival_object.get("external_ark_url") or "")
+            .rstrip("/")
+            .endswith(f"/{path}")
+        ]
+        if len(matches) != 1:
+            return None
+        legacy = False
+    else:
+        *_, collection_identifier, name = ["", *path.split("/")]
+        if collection_identifier != resource["id_0"]:
+            return None
+        matches = [
+            archival_object
+            for archival_object in archival_objects
+            if archival_object.get("component_id") == name
+        ]
+        if len(matches) != 1:
+            logger.warning(
+                f"⚠️ NO SINGLE ARCHIVAL OBJECT IN {resource['id_0']} WITH "
+                f"COMPONENT ID {name}, SKIPPING: {digital_object.get('uri', '')}"
+            )
+            return None
+        legacy = True
+    return CollectionItem(
+        archival_object_uri=matches[0]["uri"],
+        component_id=matches[0].get("component_id", ""),
+        web_access_url=web_access_url,
+        legacy=legacy,
+    )
+
+
+def get_collection_items(resource: dict) -> list[CollectionItem]:
+    """Return every item Alchemist published from resource, in component ID
+    order, read from the repository's digital objects."""
+    repository_id = config("ARCHIVESSPACE_REPOSITORY_ID", default="2")
+    items = []
+    page, last_page = 1, 1
+    while page <= last_page:
+        listing = cascflow.archivesspace_get(
+            f"/repositories/{repository_id}/digital_objects",
+            params={"page": page, "page_size": 250, "resolve[]": "linked_instances"},
+        ).json()
+        last_page = listing["last_page"]
+        for digital_object in listing["results"]:
+            if item := collection_item(digital_object, resource):
+                items.append(item)
+        page += 1
+    return sorted(items, key=lambda item: (item.component_id, item.archival_object_uri))
+
+
+def has_legacy_files(item: CollectionItem) -> bool:
+    """Whether anything is published under item's legacy path in S3."""
+    base_url = config("ALCHEMIST_BASE_URL").rstrip("/") + "/"
+    prefix = item.web_access_url[len(base_url) :]
+    return bool(
+        cascflow.s3_list_object_keys(config("ALCHEMIST_BUCKET"), f"{prefix}/")
+    )
+
+
+def select_collection_items(
+    items: list[CollectionItem], limit: int | None
+) -> tuple[list[CollectionItem], list[CollectionItem]]:
+    """Return the items a collection run updates, and the legacy items it
+    skips because nothing is published under their paths.
+
+    Without a limit, a run migrates every item at a legacy path and republishes
+    every item already on an ARK. With one, it migrates at most that many
+    items at legacy paths, in component ID order, and republishes none, so
+    each run continues where the last one stopped."""
+    selected, skipped = [], []
+    for item in (item for item in items if item.legacy):
+        if limit is not None and len(selected) >= limit:
+            break
+        if has_legacy_files(item):
+            selected.append(item)
+        else:
+            skipped.append(item)
+    if limit is None:
+        selected.extend(item for item in items if not item.legacy)
+    return selected, skipped
+
+
+def get_archival_object(uri: str) -> dict:
+    """Return the archival object at uri, resolved as
+    cascflow.find_archival_object() resolves it."""
+    return cascflow.archivesspace_get(
+        uri
+        + "?resolve[]=ancestors"
+        + "&resolve[]=digital_object"
+        + "&resolve[]=linked_agents"
+        + "&resolve[]=repository"
+        + "&resolve[]=subjects"
+        + "&resolve[]=top_container"
+    ).json()
+
+
+def log_collection_plan(
+    resource: dict,
+    items: list[CollectionItem],
+    selected: list[CollectionItem],
+    skipped: list[CollectionItem],
+) -> None:
+    legacy = sum(item.legacy for item in items)
+    logger.info(
+        f"📚 COLLECTION {resource['id_0']}: {legacy} items at legacy paths, "
+        f"{len(items) - legacy} on ARKs"
+    )
+    for item in selected:
+        action = "MIGRATE" if item.legacy else "REPUBLISH"
+        logger.info(f"🉑 {action}: {item.component_id} ({item.web_access_url})")
+    for item in skipped:
+        logger.warning(
+            f"⏭️ NOTHING PUBLISHED IN S3, SKIPPING: {item.component_id} "
+            f"({item.web_access_url})"
+        )
+    remaining = legacy - sum(item.legacy for item in selected) - len(skipped)
+    if remaining:
+        logger.info(f"➡️ {remaining} more items at legacy paths after this run")
+
+
+def update_archival_object_metadata(archival_object: dict) -> str:
+    """Republish archival_object's page and manifest from its current
+    ArchivesSpace metadata, moving it to its ARK path if it is still at a
+    legacy path. Mints its ARK first if it has none. Returns the ARK."""
+    our_ark = get_our_ark(archival_object)
+    arrangement = cascflow.get_arrangement(archival_object)
+    build_directory = tempfile.TemporaryDirectory()
+    try:
+        archival_object_level_processing(
+            build_directory, [], archival_object, arrangement, {}
+        )
+        publish_archival_object_access_files(
+            build_directory, archival_object, arrangement
+        )
+    finally:
+        build_directory.cleanup()
+    # migrate_legacy_s3_object() reads the digital object's CURRENT (possibly
+    # still-legacy) Web-Access file_version, so it must run before anything
+    # rewrites file_versions below.
+    migrated_sequenced_filepaths = migrate_legacy_s3_object(
+        archival_object, our_ark, copy_ptifs=True
+    )
+    if migrated_sequenced_filepaths:
+        cascflow.save_digital_object_file_versions(
+            archival_object,
+            build_current_file_versions(
+                archival_object, arrangement, migrated_sequenced_filepaths
+            ),
+        )
+    else:
+        update_digital_object_metadata(archival_object)
+    return our_ark
+
+
+def update_collection_metadata(resource: dict, limit: int | None) -> None:
+    """Update each item a collection run selects, carrying on past failures,
+    then clear the CloudFront cache for every ARK path. Raises at the end if
+    any item failed."""
+    items = get_collection_items(resource)
+    selected, skipped = select_collection_items(items, limit)
+    log_collection_plan(resource, items, selected, skipped)
+    updated, failed = [], []
+    for item in selected:
+        try:
+            archival_object = get_archival_object(item.archival_object_uri)
+            if not is_archival_object_eligible_for_metadata_update(archival_object):
+                failed.append(item)
+                continue
+            our_ark = update_archival_object_metadata(archival_object)
+            updated.append(item)
+            logger.info(f"✅ {item.component_id}: {our_ark}")
+        except Exception as exception:
+            failed.append(item)
+            logger.error(f"❌ {item.component_id}: {exception}")
+    if updated and config("ALCHEMIST_CLOUDFRONT_DISTRIBUTION_ID", default=False):
+        cascflow.invalidate_cloudfront_paths(
+            distribution=config("ALCHEMIST_CLOUDFRONT_DISTRIBUTION_ID"),
+            paths=[f"/ark:{config('OUR_NAAN')}/*"],
+        )
+    logger.info(
+        f"📚 COLLECTION {resource['id_0']}: {len(updated)} updated, "
+        f"{len(failed)} failed, {len(skipped)} skipped"
+    )
+    if failed:
+        message = "❌ ITEMS FAILED: " + ", ".join(item.component_id for item in failed)
+        logger.error(message)
+        raise RuntimeError(message)
+
+
+def reject_limit_for_single_item(limit: int | None) -> None:
+    if limit is not None:
+        raise RuntimeError("❌ --limit applies only to a collection identifier")
+
+
 def main():
     global args, settings_path, config, logger
     args = parser.parse_args()
@@ -2599,92 +2884,58 @@ def main():
 
     # handle the commands
     logger.debug(f"🐞 TARGET: {getattr(args, 'target', None)}")
+    limit = getattr(args, "limit", None)
+    if limit is not None and args.target != "metadata":
+        raise RuntimeError("❌ --limit applies only to --target metadata")
     if args.command == "validate":
         settings_validation_results = cascflow.validate_settings(ALCHEMIST_SETTINGS_SPEC)
         validate_settings_for_publication(settings_validation_results)
         validate_frontend_assets_for_publication()
         if args.target == "metadata":
             logger.info(args.context)
-            validation_results = cascflow.validate_metadata_identifier(args.context)
-            validate_metadata_for_update(validation_results)
+            resource = find_collection(args.context)
+            if resource:
+                items = get_collection_items(resource)
+                selected, skipped = select_collection_items(items, limit)
+                log_collection_plan(resource, items, selected, skipped)
+                if not selected:
+                    message = f"❌ NOTHING TO UPDATE IN COLLECTION {args.context}"
+                    logger.error(message)
+                    raise RuntimeError(message)
+            else:
+                reject_limit_for_single_item(limit)
+                validation_results = cascflow.validate_metadata_identifier(
+                    args.context
+                )
+                validate_metadata_for_update(validation_results)
         else:
             validation_results = cascflow.validate_digital_files(args.context)
             validate_digital_files_for_publication(validation_results, args.target)
     elif args.command == "execute":
         build_directory = tempfile.TemporaryDirectory()
         if args.target == "metadata":
-            # The context is an identifier string.
-            validation_results = cascflow.validate_metadata_identifier(args.context)
-            arrangement = None
-            for component_id, archival_object in validation_results.get(
-                "eligible_archival_objects", {}
-            ).items():
-                if not is_archival_object_eligible_for_metadata_update(
-                    archival_object
-                ):
-                    continue
-                our_ark = get_our_ark(archival_object)
-                arrangement = cascflow.get_arrangement(archival_object)
-                filepaths = []
-                sequenced_filepaths = {}
-                archival_object_level_processing(
-                    build_directory,
-                    filepaths,
-                    archival_object,
-                    arrangement,
-                    sequenced_filepaths,
+            # The context is a collection identifier or a component ID.
+            resource = find_collection(args.context)
+            if resource:
+                update_collection_metadata(resource, limit)
+            else:
+                reject_limit_for_single_item(limit)
+                validation_results = cascflow.validate_metadata_identifier(
+                    args.context
                 )
-                publish_archival_object_access_files(
-                    build_directory, archival_object, arrangement
-                )
-                # migrate_legacy_s3_object() reads the digital object's
-                # CURRENT (possibly still-legacy) Web-Access file_version, so
-                # it must run before anything rewrites file_versions below.
-                migrated_sequenced_filepaths = migrate_legacy_s3_object(
-                    archival_object, our_ark, copy_ptifs=True
-                )
-                if migrated_sequenced_filepaths:
-                    cascflow.save_digital_object_file_versions(
-                        archival_object,
-                        build_current_file_versions(
-                            archival_object, arrangement, migrated_sequenced_filepaths
-                        ),
-                    )
-                else:
-                    update_digital_object_metadata(archival_object)
-                if validation_results.get("identifier_level") == "archival_object":
-                    # Invalidate the paths for the updated metadata.
+                for archival_object in validation_results.get(
+                    "eligible_archival_objects", {}
+                ).values():
+                    if not is_archival_object_eligible_for_metadata_update(
+                        archival_object
+                    ):
+                        continue
+                    our_ark = update_archival_object_metadata(archival_object)
                     if config("ALCHEMIST_CLOUDFRONT_DISTRIBUTION_ID", default=False):
-                        # We should only have a single archival object.
-                        if arrangement is not None:
-                            cascflow.invalidate_cloudfront_paths(
-                                distribution=config(
-                                    "ALCHEMIST_CLOUDFRONT_DISTRIBUTION_ID"
-                                ),
-                                paths=[f"/{our_ark}/*"],
-                            )
-            # TODO rethink the circumstance of updating metadata for a resource-level identifier.
-            # This whole branch is currently dead: cascflow.validate_metadata_identifier()
-            # is never called with target="metadata" above, so identifier_level can never
-            # come back "resource" and a collection identifier is silently treated as a
-            # single (nonexistent) archival object instead of expanding to its members.
-            # Before wiring this back up, rethink from scratch:
-            #   - Alchemist page paths are now independent per object (/ark:NAAN/name),
-            #     not nested under a shared resource path segment, so the wildcard
-            #     invalidation below (f"/{args.context}/*") can never match anything real
-            #     and per-object invalidation would be needed for every member instead.
-            #   - get_s3_resource_archival_object_paths() (and COMMON_PATH_PREFIX) discovers
-            #     a resource's "published" archival objects by walking an S3 key prefix
-            #     scheme built around the old path pattern. Under the new ARK-based
-            #     paradigm this whole discovery mechanism, and COMMON_PATH_PREFIX itself,
-            #     may no longer be the right approach and could become obsolete.
-            if validation_results.get("identifier_level") == "resource":
-                if config("ALCHEMIST_CLOUDFRONT_DISTRIBUTION_ID", default=False):
-                    # Invalidate everything under the resource path component.
-                    cascflow.invalidate_cloudfront_paths(
-                        distribution=config("ALCHEMIST_CLOUDFRONT_DISTRIBUTION_ID"),
-                        paths=[f"/{args.context}/*"],
-                    )
+                        cascflow.invalidate_cloudfront_paths(
+                            distribution=config("ALCHEMIST_CLOUDFRONT_DISTRIBUTION_ID"),
+                            paths=[f"/{our_ark}/*"],
+                        )
         else:
             # Our target is either "publication" or "files". The context is the volume name.
             batch_set_id = datetime.datetime.now().strftime("%Y-%m-%d-%H%M%S")

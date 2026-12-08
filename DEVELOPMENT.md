@@ -296,7 +296,8 @@ the new version alongside the old one.
    ```
 2. Run `scripts/publish_frontend_assets.py` as above.
 3. Republish pages for them to pick up the new version; a `metadata` run
-   regenerates them. Pages not republished keep loading the old version.
+   regenerates them, one item or a whole collection at a time. Pages not
+   republished keep loading the old version.
 
 ## Release & Versioning
 

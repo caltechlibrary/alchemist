@@ -153,6 +153,7 @@ def test_execute_metadata_saves_minted_ark_before_a_later_failure(
         "external_ark_url": "",
     }
     patch_config_and_args(monkeypatch, tmp_path, "metadata", "aspace_1")
+    monkeypatch.setattr(alchemist, "find_collection", lambda identifier: None)
     monkeypatch.setattr(
         alchemist.cascflow,
         "validate_metadata_identifier",
@@ -301,3 +302,176 @@ def test_get_our_ark_mints_over_legacy_web_access_file_version(
         archival_object["external_ark_url"]
         == "https://resolver.example.edu/ark:99999/abc123x"
     )
+
+
+RESOURCE = {"uri": "/repositories/2/resources/7", "id_0": "collection_1"}
+
+
+def linked(number, component_id, resource=RESOURCE, external_ark_url=None):
+    return {
+        "ref": f"/repositories/2/archival_objects/{number}",
+        "_resolved": {
+            "uri": f"/repositories/2/archival_objects/{number}",
+            "component_id": component_id,
+            "resource": {"ref": resource["uri"]},
+            "external_ark_url": external_ark_url,
+        },
+    }
+
+
+def web_access_object(url, *instances, publish=True):
+    return {
+        "publish": publish,
+        "file_versions": [{"use_statement": "Web-Access", "file_uri": url}],
+        "linked_instances": list(instances),
+    }
+
+
+def use_fake_config(monkeypatch):
+    monkeypatch.setattr(
+        alchemist.cascflow.cascflow,
+        "_config",
+        lambda key, **kwargs: FAKE_CONFIG.get(key, kwargs.get("default")),
+    )
+
+
+def test_a_legacy_item_comes_from_the_archival_object_its_path_names(monkeypatch):
+    use_fake_config(monkeypatch)
+    other = {"uri": "/repositories/2/resources/1", "id_0": "collection_2"}
+    item = alchemist.collection_item(
+        web_access_object(
+            "https://digital.example.edu/collections/collection_1/aspace_1/",
+            linked(1, "aspace_1", resource=other),
+            linked(2, "aspace_1"),
+        ),
+        RESOURCE,
+    )
+    assert item == alchemist.CollectionItem(
+        archival_object_uri="/repositories/2/archival_objects/2",
+        component_id="aspace_1",
+        web_access_url="https://digital.example.edu/collections/collection_1/aspace_1",
+        legacy=True,
+    )
+
+
+def test_an_ark_item_comes_from_the_archival_object_holding_its_ark(monkeypatch):
+    use_fake_config(monkeypatch)
+    item = alchemist.collection_item(
+        web_access_object(
+            "https://digital.example.edu/ark:99999/abc",
+            linked(3, "aspace_3", external_ark_url="https://resolver.example.edu/ark:99999/abc"),
+        ),
+        RESOURCE,
+    )
+    assert item.archival_object_uri == "/repositories/2/archival_objects/3"
+    assert not item.legacy
+
+
+@pytest.mark.parametrize(
+    "digital_object",
+    [
+        # published from another collection
+        web_access_object(
+            "https://digital.example.edu/collections/collection_2/aspace_1", linked(1, "aspace_1")
+        ),
+        # not published
+        web_access_object(
+            "https://digital.example.edu/collections/collection_1/aspace_1",
+            linked(1, "aspace_1"),
+            publish=False,
+        ),
+        # its ARK is on an archival object in another collection
+        web_access_object(
+            "https://digital.example.edu/ark:99999/abc",
+            linked(
+                3,
+                "aspace_3",
+                resource={"uri": "/repositories/2/resources/1"},
+                external_ark_url="https://resolver.example.edu/ark:99999/abc",
+            ),
+        ),
+    ],
+)
+def test_other_digital_objects_are_not_collection_items(monkeypatch, digital_object):
+    use_fake_config(monkeypatch)
+    assert alchemist.collection_item(digital_object, RESOURCE) is None
+
+
+def item(component_id, legacy=True):
+    return alchemist.CollectionItem(
+        archival_object_uri=f"/repositories/2/archival_objects/{component_id}",
+        component_id=component_id,
+        web_access_url=f"https://digital.example.edu/collections/collection_1/{component_id}",
+        legacy=legacy,
+    )
+
+
+ITEMS = [item("A"), item("B"), item("C"), item("D"), item("E", legacy=False)]
+
+
+def test_without_a_limit_a_run_migrates_and_republishes_everything(monkeypatch):
+    monkeypatch.setattr(alchemist, "has_legacy_files", lambda item: item.component_id != "B")
+    selected, skipped = alchemist.select_collection_items(ITEMS, None)
+    assert [item.component_id for item in selected] == ["A", "C", "D", "E"]
+    assert [item.component_id for item in skipped] == ["B"]
+
+
+def test_a_limit_counts_migrations_only_and_republishes_nothing(monkeypatch):
+    monkeypatch.setattr(alchemist, "has_legacy_files", lambda item: item.component_id != "B")
+    selected, skipped = alchemist.select_collection_items(ITEMS, 2)
+    assert [item.component_id for item in selected] == ["A", "C"]
+    assert [item.component_id for item in skipped] == ["B"]
+
+
+def test_a_collection_run_carries_on_past_a_failure_then_raises(monkeypatch):
+    config_with_cdn = {**FAKE_CONFIG, "ALCHEMIST_CLOUDFRONT_DISTRIBUTION_ID": "E1"}
+    monkeypatch.setattr(
+        alchemist.cascflow.cascflow,
+        "_config",
+        lambda key, **kwargs: config_with_cdn.get(key, kwargs.get("default")),
+    )
+    monkeypatch.setattr(alchemist, "get_collection_items", lambda resource: ITEMS)
+    monkeypatch.setattr(alchemist, "has_legacy_files", lambda item: True)
+    monkeypatch.setattr(alchemist, "get_archival_object", lambda uri: {"uri": uri})
+    monkeypatch.setattr(
+        alchemist, "is_archival_object_eligible_for_metadata_update", lambda ao: True
+    )
+    updated = []
+
+    def update(archival_object):
+        if archival_object["uri"].endswith("/B"):
+            raise RuntimeError("simulated failure")
+        updated.append(archival_object["uri"].rsplit("/", 1)[-1])
+        return "ark:99999/x"
+
+    monkeypatch.setattr(alchemist, "update_archival_object_metadata", update)
+    invalidations = []
+    monkeypatch.setattr(
+        alchemist.cascflow,
+        "invalidate_cloudfront_paths",
+        lambda distribution, paths: invalidations.append((distribution, paths)),
+    )
+
+    with pytest.raises(RuntimeError, match="ITEMS FAILED: B"):
+        alchemist.update_collection_metadata(RESOURCE, None)
+
+    assert updated == ["A", "C", "D", "E"]
+    assert invalidations == [("E1", ["/ark:99999/*"])]
+
+
+def test_a_limit_is_refused_for_a_single_item(monkeypatch, tmp_path):
+    patch_config_and_args(monkeypatch, tmp_path, "metadata", "aspace_1")
+    monkeypatch.setattr(
+        alchemist.parser,
+        "parse_args",
+        lambda: argparse.Namespace(
+            command="execute",
+            target="metadata",
+            context="aspace_1",
+            limit=5,
+            settings=(tmp_path / "settings.ini").as_posix(),
+        ),
+    )
+    monkeypatch.setattr(alchemist, "find_collection", lambda identifier: None)
+    with pytest.raises(RuntimeError, match="only to a collection identifier"):
+        alchemist.main()
