@@ -2875,3 +2875,47 @@ def test_remove_leftover_access_files_logs_a_failed_deletion(caplog):
     assert "LEFTOVER FILE NOT REMOVED: ark:99999/abc123x/0002.mp4" in caplog.text
     assert "LEFTOVER FILE REMOVED: ark:99999/abc123x/0003.mp4" in caplog.text
     assert "LEFTOVER FILE REMOVED: ark:99999/abc123x/0002.mp4" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("remove_leftovers", "expected_deleted_keys"),
+    [(False, []), (True, ["ark:99999/abc123x/0001.ptif"])],
+)
+def test_publish_archival_object_access_files_removes_leftovers_only_when_asked(
+    monkeypatch, remove_leftovers, expected_deleted_keys
+):
+    # a metadata run builds only the page and manifest, so its publish must
+    # leave the page images it didn't build in place
+    build_directory = tempfile.TemporaryDirectory()
+    access_path = Path(build_directory.name, "collection_1", "aspace_1")
+    access_path.mkdir(parents=True)
+    for name in ["index.html", "manifest.json"]:
+        (access_path / name).write_bytes(b"")
+    monkeypatch.setattr(
+        alchemist,
+        "config",
+        lambda key, **kwargs: {
+            "OUR_NMA": "digital.example.edu",
+            "S5CMD_CMD": "s5cmd",
+            "ALCHEMIST_BUCKET": "bucket-name",
+            "AWS_ACCESS_KEY_ID": "access",
+            "AWS_SECRET_ACCESS_KEY": "secret",
+        }.get(key, kwargs.get("default")),
+    )
+    monkeypatch.setattr(
+        alchemist.subprocess, "run", lambda cmd, **kwargs: SimpleNamespace(stdout="")
+    )
+    s3_client = FakeListingS3Client({"ark:99999/abc123x/0001.ptif": 10})
+    monkeypatch.setattr(alchemist.boto3, "client", lambda *args, **kwargs: s3_client)
+
+    alchemist.publish_archival_object_access_files(
+        build_directory,
+        {
+            "component_id": "aspace_1",
+            "external_ark_url": "https://digital.example.edu/ark:99999/abc123x",
+        },
+        {"collection_id": "collection_1"},
+        remove_leftovers=remove_leftovers,
+    )
+
+    assert s3_client.deleted_keys == expected_deleted_keys

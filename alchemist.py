@@ -822,7 +822,13 @@ def publish_archival_object_access_files(
     build_directory: tempfile.TemporaryDirectory[str],
     archival_object: dict,
     arrangement: dict,
+    remove_leftovers: bool = False,
 ) -> None:
+    """Upload the files built for archival_object to its ARK. With
+    remove_leftovers, then delete what an earlier publication left there; see
+    remove_leftover_access_files(). Pass it only when the build holds every
+    page and part, as a publication or files run does, never for a metadata
+    run, whose build holds only the page and manifest."""
     archival_object_access_path = "/".join(
         [
             arrangement["collection_id"],
@@ -915,17 +921,18 @@ def publish_archival_object_access_files(
                 metadata_files,
             )
         )
-    remove_leftover_access_files(
-        s3_client,
-        bucket,
-        our_ark,
-        {
-            path.name
-            for path in Path(
-                build_directory.name, archival_object_access_path
-            ).iterdir()
-        },
-    )
+    if remove_leftovers:
+        remove_leftover_access_files(
+            s3_client,
+            bucket,
+            our_ark,
+            {
+                path.name
+                for path in Path(
+                    build_directory.name, archival_object_access_path
+                ).iterdir()
+            },
+        )
 
 
 def remove_leftover_access_files(
@@ -3111,7 +3118,10 @@ def main():
                     sequenced_filepaths,
                 )
                 publish_archival_object_access_files(
-                    build_directory, archival_object, arrangement
+                    build_directory,
+                    archival_object,
+                    arrangement,
+                    remove_leftovers=True,
                 )
                 # migrate_legacy_s3_object() reads the digital object's
                 # CURRENT (possibly still-legacy) Web-Access file_version, so

@@ -122,14 +122,19 @@ def test_execute_publication_mints_and_persists_external_ark_url(
         alchemist, "archival_object_level_processing", lambda *args: None
     )
     monkeypatch.setattr(
-        alchemist, "publish_archival_object_access_files", lambda *args: None
+        alchemist,
+        "publish_archival_object_access_files",
+        lambda *args, **kwargs: published.append(kwargs),
     )
     monkeypatch.setattr(
         alchemist, "create_digital_object_file_versions", lambda *args: None
     )
     monkeypatch.setattr(alchemist.cascflow, "move_to_stage_3", lambda *args: None)
+    published = []
 
     alchemist.main()
+
+    assert published == [{"remove_leftovers": True}]
 
     updated = patch_fake_archivesspace["archival_objects_by_uri"][
         archival_object["uri"]
