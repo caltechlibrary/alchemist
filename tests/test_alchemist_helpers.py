@@ -472,6 +472,10 @@ def test_publish_archival_object_access_files_syncs_to_ark_path(monkeypatch):
         "sync",
         "--exclude",
         "*.metadata.json",
+        "--exclude",
+        "*.mp4",
+        "--exclude",
+        "*.pdf",
         build_directory.name + "/collection_1/aspace_1/*",
         "s3://bucket-name/ark:99999/abc123x/",
     ]
@@ -523,6 +527,76 @@ def test_publish_archival_object_access_files_syncs_to_ark_path(monkeypatch):
             "ContentType": "image/tiff",
         },
     ]
+
+
+def test_publish_archival_object_access_files_copies_media_with_headers(
+    monkeypatch,
+):
+    build_directory = tempfile.TemporaryDirectory()
+    archival_object = {
+        "component_id": "aspace_1",
+        "external_ark_url": "https://digital.example.edu/ark:99999/abc123x",
+    }
+    access_path = Path(build_directory.name, "collection_1", "aspace_1")
+    access_path.mkdir(parents=True)
+    for name in ["0002.mp4", "0001.mp4", "thumbnail.webp", "index.html"]:
+        (access_path / name).write_bytes(b"")
+    monkeypatch.setattr(
+        alchemist,
+        "config",
+        lambda key, **kwargs: {
+            "OUR_NMA": "digital.example.edu",
+            "S5CMD_CMD": "s5cmd",
+            "ALCHEMIST_BUCKET": "bucket-name",
+            "AWS_ACCESS_KEY_ID": "access",
+            "AWS_SECRET_ACCESS_KEY": "secret",
+        }.get(key, kwargs.get("default")),
+    )
+    commands = []
+    monkeypatch.setattr(
+        alchemist.subprocess,
+        "run",
+        lambda cmd, **kwargs: commands.append(cmd) or SimpleNamespace(stdout=""),
+    )
+    monkeypatch.setattr(
+        alchemist.boto3, "client", lambda *args, **kwargs: SimpleNamespace()
+    )
+
+    alchemist.publish_archival_object_access_files(
+        build_directory, archival_object, {"collection_id": "collection_1"}
+    )
+
+    assert commands[0][:2] == ["s5cmd", "sync"]
+    assert commands[1:] == [
+        [
+            "s5cmd",
+            "cp",
+            "--content-type",
+            "video/mp4",
+            "--content-disposition",
+            f'inline; filename="ark_99999_abc123x_{name}"',
+            (access_path / name).as_posix(),
+            f"s3://bucket-name/ark:99999/abc123x/{name}",
+        ]
+        for name in ["0001.mp4", "0002.mp4"]
+    ]
+
+
+@pytest.mark.parametrize(
+    "sequence_indicator, suffix, filename",
+    [("0001", ".mp4", "0001.mp4"), ("0002", ".MP4", "0002.mp4"), ("0001", ".PDF", "0001.pdf")],
+)
+def test_get_published_media_filename(sequence_indicator, suffix, filename):
+    assert (
+        alchemist.get_published_media_filename(sequence_indicator, suffix) == filename
+    )
+
+
+def test_get_media_content_disposition_names_the_download_after_the_key():
+    assert (
+        alchemist.get_media_content_disposition("ark:77914/39394p", "0001.mp4")
+        == 'inline; filename="ark_77914_39394p_0001.mp4"'
+    )
 
 
 @pytest.mark.parametrize(
@@ -1768,6 +1842,30 @@ def test_get_published_media_lists_ark_prefix(monkeypatch):
     assert listed_prefixes == ["ark:99999/abc123x/"]
 
 
+def test_get_published_media_ignores_files_beside_the_sequence_named_ones(
+    monkeypatch,
+):
+    archival_object = _published_video_archival_object(
+        "https://digital.example.edu/ark:99999/abc123x"
+    )
+    monkeypatch.setattr(alchemist, "config", _video_config)
+    monkeypatch.setattr(
+        alchemist.cascflow,
+        "s3_list_object_keys",
+        lambda bucket, prefix: [
+            "ark:99999/abc123x/0001.mp4",
+            "ark:99999/abc123x/aspace_1.mp4",
+            "ark:99999/abc123x/index.html",
+            "ark:99999/abc123x/thumbnail.webp",
+        ],
+    )
+
+    assert alchemist.get_published_media(archival_object) == (
+        "video/mp4",
+        ["0001.mp4"],
+    )
+
+
 def test_get_published_media_lists_legacy_prefix(monkeypatch):
     archival_object = _published_video_archival_object(
         "https://digital.example.edu/collections/collection_1/aspace_1"
@@ -1973,9 +2071,9 @@ def test_generate_archival_object_page_stacks_sequenced_videos_in_order(
 @pytest.mark.parametrize(
     "filenames, mimetype, media_filenames",
     [
-        (["lecture_2.mp4", "lecture_1.mp4"], "video/mp4", ["lecture_1.mp4", "lecture_2.mp4"]),
-        (["aspace_1.mp4"], "video/mp4", ["aspace_1.mp4"]),
-        (["report.pdf"], "application/pdf", ["report.pdf"]),
+        (["lecture_2.mp4", "lecture_1.mp4"], "video/mp4", ["0001.mp4", "0002.mp4"]),
+        (["aspace_1.mp4"], "video/mp4", ["0001.mp4"]),
+        (["Report.PDF"], "application/pdf", ["0001.pdf"]),
         (["page_1.jpg", "page_2.jpg"], "", []),
     ],
 )
@@ -1983,10 +2081,13 @@ def test_archival_object_level_processing_chooses_the_page_type(
     monkeypatch, filenames, mimetype, media_filenames
 ):
     filepaths = [Path(filename) for filename in filenames]
+    # as execute() sequences them: a single file is always 0001
     sequenced_filepaths = {
         alchemist.get_sequence_indicator(path): path
         for path in sorted(filepaths, key=alchemist.get_sequence_indicator)
     }
+    if len(filepaths) == 1:
+        sequenced_filepaths = {"0001": filepaths[0]}
     pages = []
     monkeypatch.setattr(
         alchemist,
@@ -2425,7 +2526,7 @@ def test_get_thumbnail_url_for_a_pdf_is_its_rendered_thumbnail(monkeypatch):
     )
 
 
-def test_copy_pdf_with_thumbnail_keeps_the_filename(monkeypatch, tmp_path):
+def test_copy_pdf_with_thumbnail_names_it_by_sequence(monkeypatch, tmp_path):
     source = tmp_path / "Report.PDF"
     source.write_bytes(MINIMAL_PDF)
     build_directory = tempfile.TemporaryDirectory()
@@ -2441,11 +2542,12 @@ def test_copy_pdf_with_thumbnail_keeps_the_filename(monkeypatch, tmp_path):
         source,
         {"component_id": "aspace_1"},
         {"collection_id": "collection_1"},
+        "0001",
     )
 
     published = Path(build_directory.name) / "collection_1" / "aspace_1"
-    assert (published / "Report.PDF").read_bytes() == MINIMAL_PDF
-    assert rendered == [(published / "Report.PDF", published / "thumbnail.webp")]
+    assert (published / "0001.pdf").read_bytes() == MINIMAL_PDF
+    assert rendered == [(published / "0001.pdf", published / "thumbnail.webp")]
 
 
 @pytest.mark.skipif(shutil.which("vips") is None, reason="vips not installed")
@@ -2610,11 +2712,12 @@ def test_copy_video_with_thumbnail_uses_the_midpoint_frame(monkeypatch, tmp_path
         source,
         {"component_id": "aspace_1"},
         {"collection_id": "collection_1"},
+        "0001",
         write_thumbnail=True,
     )
 
     published = Path(build_directory.name) / "collection_1" / "aspace_1"
-    assert (published / "aspace_1.mp4").read_bytes() == b"video bytes"
+    assert (published / "0001.mp4").read_bytes() == b"video bytes"
     assert commands[0][0] == "ffprobe"
     ffmpeg = commands[1]
     assert ffmpeg[0] == "ffmpeg"
@@ -2639,11 +2742,12 @@ def test_copy_video_with_thumbnail_skips_the_thumbnail_for_a_later_tape(
         source,
         {"component_id": "lecture"},
         {"collection_id": "collection_1"},
+        "0002",
         write_thumbnail=False,
     )
 
     published = Path(build_directory.name) / "collection_1" / "lecture"
-    assert (published / "lecture_2.mp4").read_bytes() == b"tape 2"
+    assert (published / "0002.mp4").read_bytes() == b"tape 2"
     assert not (published / "thumbnail.webp").exists()
 
 

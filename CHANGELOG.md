@@ -6,6 +6,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- a video or PDF is published under its sequence number, as page images are (`ark:77914/39394p/0001.mp4`), not under its source filename, with a `Content-Disposition` header that keeps it playing in the browser and names a saved copy after its key (`ark_77914_39394p_0001.mp4`); a `metadata` run reads only the files so named when there are any
+
 ## [3.12.2]
 
 ### Fixed

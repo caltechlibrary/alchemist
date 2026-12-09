@@ -831,26 +831,53 @@ def publish_archival_object_access_files(
     )
     # TODO handle potential ARK Qualifier upstream
     our_ark = f"{archival_object['external_ark_url'].split(config('OUR_NMA'))[-1].split('/')[1]}/{archival_object['external_ark_url'].split(config('OUR_NMA'))[-1].split('/')[2]}"
+    # videos and PDFs each need their own Content-Disposition, which `s5cmd
+    # sync` can only set uniformly for the whole batch, so they are left out
+    # of the sync and copied one at a time below
+    media_excludes = []
+    for suffix in SINGLE_FILE_MEDIA_TYPES:
+        media_excludes += ["--exclude", f"*{suffix}"]
+    media_commands = [
+        [
+            config("S5CMD_CMD"),
+            "cp",
+            "--content-type",
+            SINGLE_FILE_MEDIA_TYPES[media_path.suffix],
+            "--content-disposition",
+            get_media_content_disposition(our_ark, media_path.name),
+            media_path.as_posix(),
+            f"s3://{config('ALCHEMIST_BUCKET')}/{our_ark}/{media_path.name}",
+        ]
+        for media_path in sorted(
+            Path(build_directory.name, archival_object_access_path).iterdir()
+        )
+        if media_path.suffix in SINGLE_FILE_MEDIA_TYPES
+    ]
     try:
-        s5cmd_sync = subprocess.run(
+        for command in [
             [
                 config("S5CMD_CMD"),
                 "sync",
                 "--exclude",
                 "*.metadata.json",
+                *media_excludes,
                 f"{build_directory.name}/{archival_object_access_path}/*",
                 f"s3://{config('ALCHEMIST_BUCKET')}/{our_ark}/",
             ],
-            env={
-                "AWS_ACCESS_KEY_ID": config("AWS_ACCESS_KEY_ID"),
-                "AWS_SECRET_ACCESS_KEY": config("AWS_SECRET_ACCESS_KEY"),
-            },
-            capture_output=True,
-            check=True,
-            text=True,
-        )
-        for line in s5cmd_sync.stdout.splitlines():
-            logger.debug(f"🐞 S5CMD SYNC OUTPUT: {line}")
+            *media_commands,
+        ]:
+            s5cmd_run = subprocess.run(
+                command,
+                env={
+                    "AWS_ACCESS_KEY_ID": config("AWS_ACCESS_KEY_ID"),
+                    "AWS_SECRET_ACCESS_KEY": config("AWS_SECRET_ACCESS_KEY"),
+                },
+                capture_output=True,
+                check=True,
+                text=True,
+            )
+            for line in s5cmd_run.stdout.splitlines():
+                logger.debug(f"🐞 S5CMD OUTPUT: {line}")
     except subprocess.CalledProcessError as e:
         logger.exception("‼️")
         logger.debug("🐞 S5CMD STDOUT:", e.stdout)
@@ -1268,6 +1295,25 @@ def get_sequence_indicator(filepath):
     return f"{padded}{suffix}".lower()
 
 
+PUBLISHED_MEDIA_FILENAME = re.compile(r"^\d{4}\.(mp4|pdf)$")
+
+
+def get_published_media_filename(sequence_indicator: str, suffix: str) -> str:
+    """Return the name a video or PDF is published under: its sequence
+    indicator and extension, as pyramid TIFFs are, e.g. 0001.mp4. The ARK in
+    its key already names the archival object."""
+    return f"{sequence_indicator}{suffix.lower()}"
+
+
+def get_media_content_disposition(our_ark: str, filename: str) -> str:
+    """Return the Content-Disposition header for a published video or PDF.
+    It is inline, so a browser still plays or shows the file, and names the
+    saved file after its key, e.g. ark_77914_39394p_0001.mp4 for
+    ark:77914/39394p/0001.mp4."""
+    download_name = re.sub(r"[^A-Za-z0-9.]+", "_", f"{our_ark}/{filename}")
+    return f'inline; filename="{download_name}"'
+
+
 def get_published_web_access_url(archival_object: dict) -> str | None:
     """Return the current "Web-Access" file_version URL on the digital_object,
     if any. Only create_digital_object_file_versions() (a full files/publication
@@ -1314,10 +1360,11 @@ def get_published_media(archival_object: dict) -> tuple[str, list[str]] | None:
     read a mimetype from, so what is already in S3 is the only record of
     what kind of object it is.
 
-    Publishing leaves files from an earlier publication in place, so
-    several MP4s must have distinct, contiguous sequence indicators to be
-    read as parts of one recording; anything else is more likely a stale
-    file alongside the current ones, and raises."""
+    When any media file is named as get_published_media_filename() names
+    it, only files so named count. Publishing leaves files from an earlier
+    publication in place, so several MP4s must have distinct, contiguous
+    sequence indicators to be read as parts of one recording; anything else
+    is more likely a stale file alongside the current ones, and raises."""
     prefix = get_published_key_prefix(archival_object)
     media_filenames = [
         key.rsplit("/", 1)[-1]
@@ -1328,6 +1375,16 @@ def get_published_media(archival_object: dict) -> tuple[str, list[str]] | None:
     ]
     if not media_filenames:
         return None
+    # files named as get_published_media_filename() names them are the
+    # current ones; anything else beside them, such as a redirect marker
+    # left where a file was renamed, isn't media
+    current_media_filenames = [
+        filename
+        for filename in media_filenames
+        if PUBLISHED_MEDIA_FILENAME.match(filename)
+    ]
+    if current_media_filenames:
+        media_filenames = current_media_filenames
     media_types = {
         SINGLE_FILE_MEDIA_TYPES[Path(filename).suffix.lower()]
         for filename in media_filenames
@@ -1485,10 +1542,10 @@ def migrate_legacy_s3_object(
     # ARK-based IIIF identifier from the indicator alone -- legacy filenames
     # don't necessarily already follow that convention (pre-ARK naming used
     # the source file's own stem), so PTIF copies rename rather than
-    # preserve. An mp4 keeps its filename, as it does in a full
-    # files/publication run; generate_archival_object_page() links to it by
-    # that name. Its thumbnail.webp is what get_thumbnail_url() points the
-    # image-thumbnail file_version at, so it is copied alongside.
+    # preserve. An mp4 keeps its legacy filename, and
+    # generate_archival_object_page() links to it by that name. Its
+    # thumbnail.webp is what get_thumbnail_url() points the image-thumbnail
+    # file_version at, so it is copied alongside.
     if copy_ptifs:
         for indicator, legacy_path in sequenced_filepaths.items():
             if legacy_path.suffix == ".ptif":
@@ -1865,16 +1922,19 @@ def copy_video_with_thumbnail(
     filepath: Path,
     archival_object: dict,
     arrangement: dict,
+    sequence_indicator: str,
     write_thumbnail: bool,
 ) -> None:
-    """Copy a video to the build directory as published, keeping its
-    filename. With write_thumbnail, also write a 200-pixel-wide
-    thumbnail.webp of its midpoint frame alongside it; an object with
-    several sequenced videos has one thumbnail, taken from the first.
-    Failures raise, so loop_over_archival_object_files() reports them
+    """Copy a video to the build directory under its published name (see
+    get_published_media_filename()). With write_thumbnail, also write a
+    200-pixel-wide thumbnail.webp of its midpoint frame alongside it; an
+    object with several sequenced videos has one thumbnail, taken from the
+    first. Failures raise, so loop_over_archival_object_files() reports them
     instead of publishing the object without its video."""
     video_path = Path(build_directory.name).joinpath(
-        arrangement["collection_id"], archival_object["component_id"], filepath.name
+        arrangement["collection_id"],
+        archival_object["component_id"],
+        get_published_media_filename(sequence_indicator, filepath.suffix),
     )
     video_path.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(filepath, video_path)
@@ -1944,13 +2004,16 @@ def copy_pdf_with_thumbnail(
     filepath: Path,
     archival_object: dict,
     arrangement: dict,
+    sequence_indicator: str,
 ) -> None:
-    """Copy a PDF to the build directory as published, keeping its filename,
-    with a thumbnail.webp of its first page alongside it. Failures raise, so
-    loop_over_archival_object_files() reports them instead of publishing the
-    object without its PDF."""
+    """Copy a PDF to the build directory under its published name (see
+    get_published_media_filename()), with a thumbnail.webp of its first page
+    alongside it. Failures raise, so loop_over_archival_object_files()
+    reports them instead of publishing the object without its PDF."""
     pdf_path = Path(build_directory.name).joinpath(
-        arrangement["collection_id"], archival_object["component_id"], filepath.name
+        arrangement["collection_id"],
+        archival_object["component_id"],
+        get_published_media_filename(sequence_indicator, filepath.suffix),
     )
     pdf_path.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(filepath, pdf_path)
@@ -1982,10 +2045,13 @@ def conditional_derivative_file_processing(
             filepath,
             archival_object,
             arrangement,
+            sequence_indicator,
             write_thumbnail=is_first_file,
         )
     elif type == "application/pdf":
-        copy_pdf_with_thumbnail(build_directory, filepath, archival_object, arrangement)
+        copy_pdf_with_thumbnail(
+            build_directory, filepath, archival_object, arrangement, sequence_indicator
+        )
     else:
         logger.error(
             "❌ {} FILES ARE NOT SUPPORTED AT THIS TIME: {}".format(type, filepath.name)
@@ -2046,14 +2112,16 @@ def archival_object_level_processing(
     media_filenames = []
     if filepaths:
         types = {mimetypes.guess_type(path.as_posix())[0] for path in filepaths}
-        if types == {"video/mp4"}:
-            # one video, or several played in sequence, like a lecture that
-            # spans more than one tape
-            mimetype = "video/mp4"
-            media_filenames = [path.name for path in sequenced_filepaths.values()]
-        elif len(filepaths) == 1 and types <= set(SINGLE_FILE_MEDIA_TYPES.values()):
+        if types == {"video/mp4"} or (
+            len(filepaths) == 1 and types <= set(SINGLE_FILE_MEDIA_TYPES.values())
+        ):
+            # one video or PDF, or several videos played in sequence, like a
+            # lecture that spans more than one tape
             mimetype = types.pop()
-            media_filenames = [filepaths[0].name]
+            media_filenames = [
+                get_published_media_filename(sequence_indicator, path.suffix)
+                for sequence_indicator, path in sequenced_filepaths.items()
+            ]
     else:
         published_media = get_published_media(archival_object)
         if published_media:
