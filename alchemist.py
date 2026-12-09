@@ -915,6 +915,69 @@ def publish_archival_object_access_files(
                 metadata_files,
             )
         )
+    remove_leftover_access_files(
+        s3_client,
+        bucket,
+        our_ark,
+        {
+            path.name
+            for path in Path(
+                build_directory.name, archival_object_access_path
+            ).iterdir()
+        },
+    )
+
+
+def remove_leftover_access_files(
+    s3_client, bucket: str, our_ark: str, published_filenames: set[str]
+) -> None:
+    """Delete the page images, videos, and PDFs under our_ark that aren’t
+    among published_filenames, with their .metadata.json sidecars.
+
+    Publishing uploads without deleting, so an item republished with fewer
+    pages or parts would otherwise keep the rest: a public 0008.ptif that no
+    manifest shows, or a 0003.mp4 that get_published_media() reads as part
+    of the recording. Zero-byte objects are left alone; they’re redirect
+    markers, which keep an old link working.
+
+    A failed deletion is logged, not raised, since the item is already
+    published and a leftover file is what a run without this step leaves."""
+    removable_suffixes = {".ptif", *SINGLE_FILE_MEDIA_TYPES}
+    leftover_keys = []
+    list_kwargs = {"Bucket": bucket, "Prefix": f"{our_ark}/"}
+    while True:
+        response = s3_client.list_objects_v2(**list_kwargs)
+        for s3_object in response.get("Contents", []):
+            filename = s3_object["Key"].rsplit("/", 1)[-1]
+            published_name = filename.removesuffix(".metadata.json")
+            if (
+                s3_object["Size"] > 0
+                and Path(published_name).suffix.lower() in removable_suffixes
+                and published_name not in published_filenames
+            ):
+                leftover_keys.append(s3_object["Key"])
+        if not response.get("IsTruncated"):
+            break
+        list_kwargs["ContinuationToken"] = response["NextContinuationToken"]
+    # DeleteObjects takes at most 1,000 keys a request
+    for start in range(0, len(leftover_keys), 1000):
+        response = s3_client.delete_objects(
+            Bucket=bucket,
+            Delete={
+                "Objects": [
+                    {"Key": key} for key in leftover_keys[start : start + 1000]
+                ],
+                "Quiet": True,
+            },
+        )
+        failed_keys = {error["Key"] for error in response.get("Errors", [])}
+        for error in response.get("Errors", []):
+            logger.error(
+                f"❌ LEFTOVER FILE NOT REMOVED: {error['Key']} ({error.get('Code')})"
+            )
+        for key in leftover_keys[start : start + 1000]:
+            if key not in failed_keys:
+                logger.info(f"🗑️  LEFTOVER FILE REMOVED: {key}")
 
 
 def _update_pyramid_tiff_metadata(

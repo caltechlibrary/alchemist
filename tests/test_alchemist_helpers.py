@@ -1,5 +1,6 @@
 import concurrent.futures
 import json
+import logging
 import shutil
 import subprocess
 import tempfile
@@ -457,6 +458,9 @@ def test_publish_archival_object_access_files_syncs_to_ark_path(monkeypatch):
         def copy_object(self, **kwargs):
             copy_calls.append(kwargs)
 
+        def list_objects_v2(self, **kwargs):
+            return {}
+
     monkeypatch.setattr(
         alchemist.boto3, "client", lambda *args, **kwargs: FakeS3Client()
     )
@@ -559,7 +563,9 @@ def test_publish_archival_object_access_files_copies_media_with_headers(
         lambda cmd, **kwargs: commands.append(cmd) or SimpleNamespace(stdout=""),
     )
     monkeypatch.setattr(
-        alchemist.boto3, "client", lambda *args, **kwargs: SimpleNamespace()
+        alchemist.boto3,
+        "client",
+        lambda *args, **kwargs: SimpleNamespace(list_objects_v2=lambda **kwargs: {}),
     )
 
     alchemist.publish_archival_object_access_files(
@@ -2784,3 +2790,88 @@ def test_loop_over_archival_object_files_marks_only_the_first_file(monkeypatch):
         ("lecture_1.mp4", True),
         ("lecture_2.mp4", False),
     ]
+
+
+class FakeListingS3Client:
+    """Lists the given {key: size} objects one per page, so the listing must
+    follow continuation tokens, and records the keys it is asked to delete."""
+
+    def __init__(self, objects, failing_keys=()):
+        self.objects = list(objects.items())
+        self.failing_keys = set(failing_keys)
+        self.deleted_keys = []
+
+    def list_objects_v2(self, Bucket, Prefix, ContinuationToken=None):
+        assert Bucket == "bucket-name"
+        listed = [item for item in self.objects if item[0].startswith(Prefix)]
+        index = int(ContinuationToken or 0)
+        response = {
+            "Contents": [
+                {"Key": key, "Size": size} for key, size in listed[index : index + 1]
+            ]
+        }
+        if index + 1 < len(listed):
+            response.update(IsTruncated=True, NextContinuationToken=str(index + 1))
+        return response
+
+    def delete_objects(self, Bucket, Delete):
+        keys = [entry["Key"] for entry in Delete["Objects"]]
+        self.deleted_keys += [key for key in keys if key not in self.failing_keys]
+        return {
+            "Errors": [
+                {"Key": key, "Code": "AccessDenied"}
+                for key in keys
+                if key in self.failing_keys
+            ]
+        }
+
+
+def test_remove_leftover_access_files_removes_what_was_not_published():
+    s3_client = FakeListingS3Client(
+        {
+            "ark:99999/abc123x/0001.ptif": 10,
+            "ark:99999/abc123x/0002.ptif": 10,
+            "ark:99999/abc123x/0003.ptif": 10,
+            "ark:99999/abc123x/0003.ptif.metadata.json": 10,
+            "ark:99999/abc123x/0002.mp4": 10,
+            "ark:99999/abc123x/Lecture.MP4": 10,
+            "ark:99999/abc123x/0001.pdf": 10,
+            "ark:99999/abc123x/Old name.mp4": 0,
+            "ark:99999/abc123x/thumbnail.webp": 10,
+            "ark:99999/abc123x/index.html": 10,
+            "ark:99999/abc123x/manifest.json": 10,
+            "ark:99999/abc123xy/0009.ptif": 10,
+        }
+    )
+
+    alchemist.remove_leftover_access_files(
+        s3_client,
+        "bucket-name",
+        "ark:99999/abc123x",
+        {"0001.ptif", "0002.ptif", "0002.ptif.metadata.json", "index.html"},
+    )
+
+    assert s3_client.deleted_keys == [
+        "ark:99999/abc123x/0003.ptif",
+        "ark:99999/abc123x/0003.ptif.metadata.json",
+        "ark:99999/abc123x/0002.mp4",
+        "ark:99999/abc123x/Lecture.MP4",
+        "ark:99999/abc123x/0001.pdf",
+    ]
+
+
+def test_remove_leftover_access_files_logs_a_failed_deletion(caplog):
+    s3_client = FakeListingS3Client(
+        {"ark:99999/abc123x/0002.mp4": 10, "ark:99999/abc123x/0003.mp4": 10},
+        failing_keys={"ark:99999/abc123x/0002.mp4"},
+    )
+
+    with caplog.at_level(logging.INFO, logger="alchemist"):
+        alchemist.remove_leftover_access_files(
+            s3_client, "bucket-name", "ark:99999/abc123x", {"0001.mp4"}
+        )
+
+    assert s3_client.deleted_keys == ["ark:99999/abc123x/0003.mp4"]
+    assert "LEFTOVER FILE NOT REMOVED: ark:99999/abc123x/0002.mp4" in caplog.text
+    assert "LEFTOVER FILE REMOVED: ark:99999/abc123x/0003.mp4" in caplog.text
+    assert "LEFTOVER FILE REMOVED: ark:99999/abc123x/0002.mp4" not in caplog.text
