@@ -1384,6 +1384,36 @@ def get_media_content_disposition(our_ark: str, filename: str) -> str:
     return f'inline; filename="{download_name}"'
 
 
+def number_legacy_media(filenames: list[str]) -> dict[str, str]:
+    """Return the sequence indicators a legacy item’s videos are published
+    under at its ARK, mapped to their legacy filenames: 0001, 0002, and so on,
+    in the order of the indicators in their names. A single video is 0001
+    whatever its name, as a single source file is."""
+    ordered = sorted(
+        filenames,
+        key=lambda filename: (get_sequence_indicator(Path(filename)), filename),
+    )
+    return {f"{number:04}": filename for number, filename in enumerate(ordered, 1)}
+
+
+def copy_media_with_headers(
+    s3_client, bucket: str, source_key: str, our_ark: str, filename: str
+) -> None:
+    """Copy a video or PDF to our_ark/filename with the Content-Type and
+    Content-Disposition it is uploaded with. A managed copy, so a file over
+    the 5 GB CopyObject limit is copied in parts."""
+    s3_client.copy(
+        {"Bucket": bucket, "Key": source_key},
+        bucket,
+        f"{our_ark}/{filename}",
+        ExtraArgs={
+            "ContentType": SINGLE_FILE_MEDIA_TYPES[Path(filename).suffix],
+            "ContentDisposition": get_media_content_disposition(our_ark, filename),
+            "MetadataDirective": "REPLACE",
+        },
+    )
+
+
 def get_published_web_access_url(archival_object: dict) -> str | None:
     """Return the current "Web-Access" file_version URL on the digital_object,
     if any. Only create_digital_object_file_versions() (a full files/publication
@@ -1417,6 +1447,12 @@ def get_published_key_prefix(archival_object: dict) -> str:
         return web_access_url.split(config("ALCHEMIST_BASE_URL").rstrip("/") + "/", 1)[
             -1
         ]
+    return get_ark_key_prefix(archival_object)
+
+
+def get_ark_key_prefix(archival_object: dict) -> str:
+    """Return the S3 key prefix (no trailing slash) of archival_object’s
+    ARK, e.g. ark:77914/39394p."""
     # TODO handle potential ARK Qualifier upstream
     return "/".join(
         archival_object["external_ark_url"].split(config("OUR_NMA"))[-1].split("/")[1:3]
@@ -1467,7 +1503,15 @@ def get_published_media(archival_object: dict) -> tuple[str, list[str]] | None:
                 "❌ VIDEOS WITHOUT DISTINCT, CONTIGUOUS SEQUENCE INDICATORS"
                 f" PUBLISHED UNDER: {prefix}"
             )
-    return media_types.pop(), sorted(
+    mimetype = media_types.pop()
+    if mimetype == "video/mp4" and prefix != get_ark_key_prefix(archival_object):
+        # a metadata run copies a legacy item’s videos to its ARK under
+        # these names, and the page it builds links to them there
+        return mimetype, [
+            get_published_media_filename(indicator, Path(filename).suffix)
+            for indicator, filename in number_legacy_media(media_filenames).items()
+        ]
+    return mimetype, sorted(
         media_filenames, key=lambda filename: get_sequence_indicator(Path(filename))
     )
 
@@ -1604,24 +1648,31 @@ def migrate_legacy_s3_object(
         else:
             for indicator, filename in zip(indicators, other_filenames):
                 sequenced_filepaths[indicator] = Path(filename)
-    for filename in legacy_mp4_filenames:
-        sequenced_filepaths.setdefault(get_sequence_indicator(Path(filename)), Path(filename))
+    for indicator, filename in number_legacy_media(legacy_mp4_filenames).items():
+        sequenced_filepaths.setdefault(indicator, Path(filename))
 
     # A PTIF's new key's filename must be {indicator}.ptif, matching how
     # get_thumbnail_url()/build_current_file_versions() construct the
     # ARK-based IIIF identifier from the indicator alone -- legacy filenames
     # don't necessarily already follow that convention (pre-ARK naming used
     # the source file's own stem), so PTIF copies rename rather than
-    # preserve. An mp4 keeps its legacy filename, and
-    # generate_archival_object_page() links to it by that name. Its
-    # thumbnail.webp is what get_thumbnail_url() points the image-thumbnail
-    # file_version at, so it is copied alongside.
+    # preserve. An mp4 is likewise renamed for its indicator, as
+    # get_published_media() names it for the page, and copied with the
+    # headers it would be uploaded with. Its thumbnail.webp is what
+    # get_thumbnail_url() points the image-thumbnail file_version at, so it
+    # is copied alongside.
     if copy_ptifs:
         for indicator, legacy_path in sequenced_filepaths.items():
-            if legacy_path.suffix == ".ptif":
-                new_filename = f"{indicator}{legacy_path.suffix}"
-            else:
-                new_filename = legacy_path.name
+            if legacy_path.suffix == ".mp4":
+                copy_media_with_headers(
+                    cascflow.establish_s3_connection(),
+                    bucket,
+                    f"{legacy_prefix}/{legacy_path.name}",
+                    our_ark,
+                    get_published_media_filename(indicator, legacy_path.suffix),
+                )
+                continue
+            new_filename = f"{indicator}{legacy_path.suffix}"
             cascflow.s3_copy_object(
                 bucket,
                 f"{legacy_prefix}/{legacy_path.name}",

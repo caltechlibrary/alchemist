@@ -1872,7 +1872,7 @@ def test_get_published_media_ignores_files_beside_the_sequence_named_ones(
     )
 
 
-def test_get_published_media_lists_legacy_prefix(monkeypatch):
+def test_get_published_media_names_legacy_videos_as_migrated(monkeypatch):
     archival_object = _published_video_archival_object(
         "https://digital.example.edu/collections/collection_1/aspace_1"
     )
@@ -1881,7 +1881,10 @@ def test_get_published_media_lists_legacy_prefix(monkeypatch):
 
     def fake_s3_list_object_keys(bucket, prefix):
         listed_prefixes.append(prefix)
-        return ["collections/collection_1/aspace_1/aspace_1.mp4"]
+        return [
+            "collections/collection_1/aspace_1/lecture_3.mp4",
+            "collections/collection_1/aspace_1/lecture_2.mp4",
+        ]
 
     monkeypatch.setattr(
         alchemist.cascflow, "s3_list_object_keys", fake_s3_list_object_keys
@@ -1889,7 +1892,7 @@ def test_get_published_media_lists_legacy_prefix(monkeypatch):
 
     assert alchemist.get_published_media(archival_object) == (
         "video/mp4",
-        ["aspace_1.mp4"],
+        ["0001.mp4", "0002.mp4"],
     )
     assert listed_prefixes == ["collections/collection_1/aspace_1/"]
 
@@ -2207,7 +2210,7 @@ def test_matomo_tracker_needs_both_settings(monkeypatch):
     assert alchemist.get_matomo_tracker_url() == ""
 
 
-def test_migrate_legacy_s3_object_keeps_mp4_filename_and_copies_thumbnail(
+def test_migrate_legacy_s3_object_renames_mp4_with_headers_and_copies_thumbnail(
     monkeypatch,
 ):
     archival_object = _migration_archival_object(
@@ -2218,10 +2221,18 @@ def test_migrate_legacy_s3_object_keeps_mp4_filename_and_copies_thumbnail(
         alchemist.cascflow,
         "s3_list_object_keys",
         lambda bucket, prefix: [
-            "collections/collection_1/aspace_1/aspace_1.mp4",
+            "collections/collection_1/aspace_1/Lecture 7.mp4",
             "collections/collection_1/aspace_1/index.html",
             "collections/collection_1/aspace_1/thumbnail.webp",
         ],
+    )
+    media_copies = []
+    monkeypatch.setattr(
+        alchemist.cascflow,
+        "establish_s3_connection",
+        lambda: SimpleNamespace(
+            copy=lambda *args, **kwargs: media_copies.append((args, kwargs))
+        ),
     )
     copy_calls = []
     monkeypatch.setattr(
@@ -2237,17 +2248,49 @@ def test_migrate_legacy_s3_object_keeps_mp4_filename_and_copies_thumbnail(
         archival_object, "ark:99999/abc123x", copy_ptifs=True
     )
 
-    assert result == {"0001": Path("aspace_1.mp4")}
-    assert set(copy_calls) == {
+    assert result == {"0001": Path("Lecture 7.mp4")}
+    assert media_copies == [
         (
-            "collections/collection_1/aspace_1/aspace_1.mp4",
-            "ark:99999/abc123x/aspace_1.mp4",
-        ),
+            (
+                {
+                    "Bucket": "test-bucket",
+                    "Key": "collections/collection_1/aspace_1/Lecture 7.mp4",
+                },
+                "test-bucket",
+                "ark:99999/abc123x/0001.mp4",
+            ),
+            {
+                "ExtraArgs": {
+                    "ContentType": "video/mp4",
+                    "ContentDisposition": (
+                        'inline; filename="ark_99999_abc123x_0001.mp4"'
+                    ),
+                    "MetadataDirective": "REPLACE",
+                }
+            },
+        )
+    ]
+    assert set(copy_calls) == {
         (
             "collections/collection_1/aspace_1/thumbnail.webp",
             "ark:99999/abc123x/thumbnail.webp",
         ),
     }
+
+
+@pytest.mark.parametrize(
+    ("filenames", "expected"),
+    [
+        (["aspace_1.mp4"], {"0001": "aspace_1.mp4"}),
+        (["HaleGE_01_02_003.mp4"], {"0001": "HaleGE_01_02_003.mp4"}),
+        (
+            ["tape_3.mp4", "tape_2.mp4"],
+            {"0001": "tape_2.mp4", "0002": "tape_3.mp4"},
+        ),
+    ],
+)
+def test_number_legacy_media(filenames, expected):
+    assert alchemist.number_legacy_media(filenames) == expected
 
 
 @pytest.mark.parametrize("mimetype", ["", "video/mp4"])

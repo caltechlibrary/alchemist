@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - a video or PDF is published under its sequence number, as page images are (`ark:77914/39394p/0001.mp4`), not under its source filename, with a `Content-Disposition` header that keeps it playing in the browser and names a saved copy after its key (`ark_77914_39394p_0001.mp4`); a `metadata` run reads only the files so named when there are any
+- a `metadata` run that moves an item to its ARK copies its videos there under sequence numbers too, in the order of the numbers in their names, with the same headers, and its page links to them by those names
 - a `publication` or `files` run removes the page images, videos, and PDFs left under its ARK from an earlier publication that the new one doesn’t include, such as `0008.ptif` after a republish with seven pages; redirect markers stay
 
 ## [3.12.2]
