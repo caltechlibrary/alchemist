@@ -6,6 +6,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Alchemist asks cascflow to publish each digital object it saves file versions on. cascflow 6.0.0 no longer publishes as a side effect, so a Distillery preservation run leaves a digital object’s published setting as it was, and the digital objects Distillery creates stay unpublished (cascflow v6.0.0)
+
 ## [3.13.0]
 
 ### Changed

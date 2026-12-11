@@ -762,7 +762,9 @@ def create_digital_object_file_versions(
             f"❌ MULTIPLE DIGITAL OBJECTS FOUND: {archival_object['component_id']}"
         )
     elif digital_object_count == 1:
-        cascflow.save_digital_object_file_versions(archival_object, file_versions)
+        cascflow.save_digital_object_file_versions(
+            archival_object, file_versions, publish=True
+        )
     elif digital_object_count < 1:
         # returns new archival_object with digital_object instance included
         (
@@ -771,7 +773,9 @@ def create_digital_object_file_versions(
         ) = cascflow.create_digital_object(
             archival_object, digital_object_type=digital_object_type
         )
-        cascflow.save_digital_object_file_versions(archival_object, file_versions)
+        cascflow.save_digital_object_file_versions(
+            archival_object, file_versions, publish=True
+        )
 
 
 def update_digital_object_metadata(archival_object: dict) -> None:
@@ -3014,6 +3018,7 @@ def update_archival_object_metadata(archival_object: dict) -> str:
             build_current_file_versions(
                 archival_object, arrangement, migrated_sequenced_filepaths
             ),
+            publish=True,
         )
     else:
         update_digital_object_metadata(archival_object)

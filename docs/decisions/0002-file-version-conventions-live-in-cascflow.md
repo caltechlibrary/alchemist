@@ -18,8 +18,8 @@ Alchemist passed in, and nothing in this repository says so:
   `use_statement` Alchemist never writes.
 - Entries Alchemist didn’t pass but owns are **demoted** to `publish: false`
   and `is_representative: false`; other pipelines’ entries are left alone.
-- The `digital_object` itself has its `digital_object_id`, `title`, and
-  `publish` fields overwritten as a side effect of saving file_versions.
+- The `digital_object` itself has its `digital_object_id` and `title`
+  fields overwritten as a side effect of saving file_versions.
 
 Two things make this worth recording rather than leaving to be rediscovered.
 
@@ -103,8 +103,11 @@ order) plus a one-time addition to the ArchivesSpace instance’s `use_statement
 enumeration, which is outside every repository here. A value missing from the
 enumeration is rejected by the backend.
 
-Publishing is not opt-in: saving file_versions sets `publish: true` on the
-`digital_object`.
+Publishing the `digital_object` is Alchemist’s decision, not a side effect:
+every call passes `publish=True`. Without it, cascflow keeps the
+`digital_object`’s existing `publish` value, and one `create_digital_object()`
+just made is unpublished. Distillery passes nothing, so its preservation runs
+leave the flag as Alchemist set it.
 
 ## More Information
 
