@@ -1,3 +1,7 @@
+from types import SimpleNamespace
+
+import pytest
+
 import alchemist
 
 
@@ -42,25 +46,46 @@ def test_create_digital_object_adds_instance(monkeypatch):
     assert updated_ao["instances"][0]["digital_object"]["ref"] == "/digital_objects/1"
 
 
-def test_save_digital_object_file_versions_calls(monkeypatch):
-    # Simulate save_digital_object_file_versions as a no-op
-    called = {}
-
-    def fake_save(archival_object, file_versions):
-        called["archival_object"] = archival_object
-        called["file_versions"] = file_versions
-
-    monkeypatch.setattr(
-        alchemist.cascflow, "save_digital_object_file_versions", fake_save
-    )
-    ao = {
-        "component_id": "aspace_1",
-        "instances": [{"digital_object": {"ref": "/digital_objects/1"}}],
+@pytest.mark.parametrize("has_digital_object", [True, False])
+def test_create_digital_object_file_versions_publishes_the_digital_object(
+    monkeypatch, tmp_path, has_digital_object
+):
+    # cascflow leaves a digital object’s publish flag alone unless told, and
+    # create_digital_object() makes it unpublished, so Alchemist has to ask
+    # for publication on both paths.
+    item_directory = tmp_path / "collection" / "item"
+    item_directory.mkdir(parents=True)
+    (item_directory / "item_0001.ptif").write_bytes(b"")
+    build_directory = SimpleNamespace(name=str(tmp_path))
+    archival_object = {
+        "component_id": "item",
+        "instances": (
+            [{"digital_object": {"ref": "/digital_objects/1"}}]
+            if has_digital_object
+            else []
+        ),
     }
     file_versions = [{"file_uri": "uri"}]
-    alchemist.cascflow.save_digital_object_file_versions(ao, file_versions)
-    assert called["archival_object"] == ao
-    assert called["file_versions"] == file_versions
+    saves = []
+    monkeypatch.setattr(
+        alchemist, "build_current_file_versions", lambda *args: file_versions
+    )
+    monkeypatch.setattr(
+        alchemist.cascflow,
+        "create_digital_object",
+        lambda ao, digital_object_type="": ("/digital_objects/1", ao),
+    )
+    monkeypatch.setattr(
+        alchemist.cascflow,
+        "save_digital_object_file_versions",
+        lambda ao, fvs, **kwargs: saves.append((fvs, kwargs)),
+    )
+
+    alchemist.create_digital_object_file_versions(
+        build_directory, [], archival_object, {"collection_id": "collection"}, {}
+    )
+
+    assert saves == [(file_versions, {"publish": True})]
 
 
 def test_config_returns_value(monkeypatch):
